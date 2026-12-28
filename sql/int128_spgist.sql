@@ -67,6 +67,40 @@ SELECT count(*) FROM int128_spgist_same WHERE v < 5::int128;
 RESET enable_seqscan;
 
 --
+-- Skewed data: the median equals the smallest value on a page. Splits must
+-- still separate the other keys, so a point lookup reads only a few pages.
+--
+CREATE TABLE int128_spgist_skew (v int128);
+INSERT INTO int128_spgist_skew
+SELECT CASE WHEN g % 10 < 7 THEN 0 ELSE g END FROM generate_series(1, 50000) g;
+CREATE INDEX int128_spgist_skew_idx ON int128_spgist_skew USING spgist (v);
+
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+DO $$
+DECLARE
+    plan json;
+    pages bigint;
+BEGIN
+    EXECUTE 'EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, COSTS OFF, FORMAT JSON)
+             SELECT * FROM int128_spgist_skew WHERE v = 49999' INTO plan;
+    plan := plan->0->'Plan';
+    pages := (plan->>'Shared Hit Blocks')::bigint +
+             (plan->>'Shared Read Blocks')::bigint;
+    IF plan->>'Index Name' IS DISTINCT FROM 'int128_spgist_skew_idx'
+       OR (plan->>'Actual Rows')::numeric <> 1
+       OR pages > 50 THEN
+        RAISE EXCEPTION 'skewed SP-GiST lookup is not pruned: %', plan;
+    END IF;
+END
+$$;
+SELECT count(*) FROM int128_spgist_skew WHERE v = 0;
+SELECT count(*) FROM int128_spgist_skew WHERE v > 0;
+RESET enable_bitmapscan;
+RESET enable_seqscan;
+DROP TABLE int128_spgist_skew;
+
+--
 -- Exact distance ordering, including values indistinguishable as float8
 --
 SET enable_seqscan = off;

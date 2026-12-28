@@ -9,10 +9,9 @@
  * selects the instruction sequence for each operation and target.
  *
  * Because PostgreSQL has no 16-byte typalign, values may be only 8-byte
- * aligned in tuples.  Loading and storing through memcpy() keeps the code
- * correct on strict-alignment targets while still compiling to two 64-bit
- * moves; casting the pointer to int128 * would let the compiler emit
- * aligned 16-byte loads.
+ * aligned in tuples.  PostgreSQL declares its int128 C type with that reduced
+ * alignment, and values are loaded and stored with memcpy(), so no code here
+ * depends on 16-byte alignment.
  *
  * Copyright (c) 2026, CYBERTEC PostgreSQL International GmbH
  *
@@ -1486,8 +1485,10 @@ int128_gist_consistent(PG_FUNCTION_ARGS)
  *   label 0: values < pivot
  *   label 1: values >= pivot
  *
- * The median partitions the current page. Ordered inserts can still skew
- * the tree. inner_consistent() prunes a node when the query operator
+ * The median partitions the current page. If the median is also the smallest
+ * value, the next larger value is used, so that both nodes receive values
+ * whenever the page holds more than one distinct key. Ordered inserts can
+ * still skew the tree. inner_consistent() prunes a node when the query operator
  * cannot match any value in that node's half-open range.
  *---------------------------------------------------------*/
 
@@ -1589,6 +1590,14 @@ int128_spgist_picksplit(PG_FUNCTION_ARGS)
 
 	qsort(vals, in->nTuples, sizeof(int128), cmp_int128_ptr);
 	pivot = vals[in->nTuples / 2];
+
+	/*
+	 * When the smallest value fills half the page or more, the median equals
+	 * it and nothing would go to node 0.  Move up to the next distinct value.
+	 * If all values are equal, core marks the tuple allTheSame.
+	 */
+	for (i = in->nTuples / 2 + 1; pivot == vals[0] && i < in->nTuples; i++)
+		pivot = vals[i];
 
 	out->hasPrefix = true;
 	out->prefixDatum = int128_make(pivot);
