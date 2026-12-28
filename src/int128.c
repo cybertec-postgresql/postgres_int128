@@ -5,8 +5,8 @@
  *
  * The type is a fixed-length, pass-by-reference 16-byte value.  Arithmetic
  * is performed on the compiler's native 128-bit integer type and checked
- * for overflow with the __builtin_*_overflow primitives, which compile to
- * a single flag-setting instruction on all supported platforms.
+ * for overflow with the __builtin_*_overflow primitives. The compiler
+ * selects the instruction sequence for each operation and target.
  *
  * Because PostgreSQL has no 16-byte typalign, values may be only 8-byte
  * aligned in tuples.  Loading and storing through memcpy() keeps the code
@@ -2020,6 +2020,105 @@ int128_factorial(PG_FUNCTION_ARGS)
 										Int64GetDatum((int64) v)));
 }
 
+/*
+ * Return the angle as q * pi/2 + r (modulo 2*pi). For small integers the
+ * conversion is exact, so leave all argument reduction to the math library.
+ * For large integers reduce to [-pi/4, pi/4] before converting to float8.
+ * Keeping 120 decimal places leaves over 80 after a 39-digit quotient,
+ * including for remainders very close to a zero or pole.
+ */
+static float8
+int128_trig_argument(int128 v, int *quadrant)
+{
+	static const char quarter_pi_str[] =
+		"0.785398163397448309615660845819875721049292349843776455243736"
+		"148076954101571552249657008706335529266995537021628320576662";
+	const int128 exact_limit = (int128) 1 << 53;
+	Numeric		quarter_pi;
+	Numeric		half_pi;
+	Numeric		two_pi;
+	Numeric		r;
+	int			q = 0;
+	float8		result;
+
+	if (v >= -exact_limit && v <= exact_limit)
+	{
+		*quadrant = 0;
+		return (float8) v;
+	}
+
+	quarter_pi = DatumGetNumeric(DirectFunctionCall3(numeric_in,
+													 CStringGetDatum(quarter_pi_str),
+													 ObjectIdGetDatum(InvalidOid),
+													 Int32GetDatum(-1)));
+	half_pi = numeric_add_opt_error(quarter_pi, quarter_pi, NULL);
+	two_pi = numeric_mul_opt_error(half_pi, int64_to_numeric(4), NULL);
+
+	/* Take the absolute value in numeric so INT128_MIN is safe. */
+	r = int128_to_numeric_internal(v);
+	if (v < 0)
+		r = DatumGetNumeric(DirectFunctionCall1(numeric_abs, NumericGetDatum(r)));
+	r = numeric_mod_opt_error(r, two_pi, NULL);
+	/* At most four subtractions, all in decimal arithmetic. */
+	while (DatumGetInt32(DirectFunctionCall2(numeric_cmp, NumericGetDatum(r),
+											 NumericGetDatum(quarter_pi))) > 0)
+	{
+		r = numeric_sub_opt_error(r, half_pi, NULL);
+		q++;
+	}
+	*quadrant = (v < 0 ? 4 - q : q) % 4;
+	result = DatumGetFloat8(DirectFunctionCall1(numeric_float8, NumericGetDatum(r)));
+	return v < 0 ? -result : result;
+}
+
+PG_FUNCTION_INFO_V1(int128_sin);
+Datum
+int128_sin(PG_FUNCTION_ARGS)
+{
+	int			q;
+	float8		r = int128_trig_argument(int128_get(PG_GETARG_DATUM(0)), &q);
+	float8		y = DatumGetFloat8(DirectFunctionCall1((q & 1) ? dcos : dsin,
+													   Float8GetDatum(r)));
+
+	PG_RETURN_FLOAT8(q >= 2 ? -y : y);
+}
+
+PG_FUNCTION_INFO_V1(int128_cos);
+Datum
+int128_cos(PG_FUNCTION_ARGS)
+{
+	int			q;
+	float8		r = int128_trig_argument(int128_get(PG_GETARG_DATUM(0)), &q);
+	float8		y = DatumGetFloat8(DirectFunctionCall1((q & 1) ? dsin : dcos,
+													   Float8GetDatum(r)));
+
+	PG_RETURN_FLOAT8(q == 1 || q == 2 ? -y : y);
+}
+
+PG_FUNCTION_INFO_V1(int128_tan);
+Datum
+int128_tan(PG_FUNCTION_ARGS)
+{
+	int			q;
+	float8		r = int128_trig_argument(int128_get(PG_GETARG_DATUM(0)), &q);
+	float8		y = DatumGetFloat8(DirectFunctionCall1((q & 1) ? dcot : dtan,
+													   Float8GetDatum(r)));
+
+	PG_RETURN_FLOAT8((q & 1) ? -y : y);
+}
+
+PG_FUNCTION_INFO_V1(int128_cot);
+Datum
+int128_cot(PG_FUNCTION_ARGS)
+{
+	int			q;
+	float8		r = int128_trig_argument(int128_get(PG_GETARG_DATUM(0)), &q);
+	float8		y = DatumGetFloat8(DirectFunctionCall1((q & 1) ? dtan : dcot,
+													   Float8GetDatum(r)));
+
+	PG_RETURN_FLOAT8((q & 1) ? -y : y);
+}
+
 #define INT128_TRIG_1(name, cfunc) \
 PG_FUNCTION_INFO_V1(int128_##name); \
 Datum \
@@ -2029,10 +2128,6 @@ int128_##name(PG_FUNCTION_ARGS) \
 	PG_RETURN_DATUM(DirectFunctionCall1(cfunc, Float8GetDatum(f))); \
 }
 
-INT128_TRIG_1(sin, dsin)
-INT128_TRIG_1(cos, dcos)
-INT128_TRIG_1(tan, dtan)
-INT128_TRIG_1(cot, dcot)
 INT128_TRIG_1(asin, dasin)
 INT128_TRIG_1(acos, dacos)
 INT128_TRIG_1(atan, datan)
@@ -2065,7 +2160,7 @@ int128_bit_count(PG_FUNCTION_ARGS)
 	uint64		lo = (uint64) v;
 	uint64		hi = (uint64) (((uint128) v) >> 64);
 
-	PG_RETURN_INT32(__builtin_popcountll(lo) + __builtin_popcountll(hi));
+	PG_RETURN_INT64(__builtin_popcountll(lo) + __builtin_popcountll(hi));
 }
 
 PG_FUNCTION_INFO_V1(int128_width_bucket);

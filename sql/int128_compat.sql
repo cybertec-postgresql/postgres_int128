@@ -12,6 +12,8 @@ DROP FUNCTION round(integer, integer);
 CREATE VIEW ordinary_calls AS
 SELECT round(42,1), trunc(9,1), log(2,8), div(7,3), scale(1), min_scale(1),
        trim_scale(1), factorial(5), width_bucket(1, ARRAY[0,1,2]);
+-- Mixed atan2 overloads must not capture calls with two ordinary coordinates.
+CREATE VIEW ordinary_angles AS SELECT atan2(3, 4.0) AS a, atan2(3.0, 4) AS b;
 SELECT round('12.34',1), trunc('12.34',1), log(2,'8'), div('7.5',2),
        scale('12.3'), min_scale('12.3'), trim_scale('12.30'), factorial('5');
 SELECT round(NULL, 2) IS NULL, div(7, NULL) IS NULL, log(NULL, 8) IS NULL;
@@ -29,5 +31,6 @@ SET LOCAL search_path = int128_test, pg_catalog;
 SELECT count(*) AS ordering_operators FROM pg_amop
 WHERE amoplefttype = 'int128'::regtype AND amoppurpose = 'o';
 DROP EXTENSION int128;
+SELECT a = b AS same_angle FROM ordinary_angles;
 SELECT * FROM ordinary_calls;
 ROLLBACK;

@@ -885,6 +885,18 @@ RETURNS float8
 AS 'MODULE_PATHNAME', 'int128_atan2'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+-- A numeric or real coordinate can use PostgreSQL's implicit cast to
+-- float8. Keep the int128 conversion explicit and local to atan2.
+CREATE FUNCTION atan2(int128, float8)
+RETURNS float8
+LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE
+RETURN pg_catalog.atan2($1::float8, $2);
+
+CREATE FUNCTION atan2(float8, int128)
+RETURNS float8
+LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE
+RETURN pg_catalog.atan2($1, $2::float8);
+
 CREATE FUNCTION sinh(int128)
 RETURNS float8
 AS 'MODULE_PATHNAME', 'int128_sinh'
@@ -926,7 +938,7 @@ AS 'MODULE_PATHNAME', 'int128_radians'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION bit_count(int128)
-RETURNS int4
+RETURNS bigint
 AS 'MODULE_PATHNAME', 'int128_bit_count'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 

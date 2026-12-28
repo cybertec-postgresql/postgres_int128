@@ -41,9 +41,34 @@ SELECT sinh(0::int128), cosh(0::int128), tanh(0::int128),
        asinh(0::int128), acosh(1::int128), atanh(0::int128);
 SELECT degrees(1::int128), radians(180::int128);
 
+-- Reference values computed at high precision, including a near-pole angle.
+-- Compare relative errors so that small nonzero values cannot round to zero.
+WITH angles(v, s, c, t, ct) AS (VALUES
+    ('9007199254740993'::int128,
+     -0.9034039880133538, 0.4287904318447045, -2.106866014073142, -0.47463863070567525),
+    ('-170141183460469231731687303715884105728',
+     -0.6233855129558702, 0.78191463871496, -0.7972552016424389, -1.2543035127771924),
+    ('170141183460469231731687303715884105727',
+     -0.32114185098033826, 0.9470311037916982, -0.3391038052441562, -2.948949509074355),
+    ('30364169484902872850253606297724205522',
+     1.0, -6.031931787341501e-39, -1.657843681353594e38, -6.031931787341501e-39)
+)
+SELECT bool_and(abs(sin(v) / s::float8 - 1) < 1e-14) AS sin_ok,
+       bool_and(abs(cos(v) / c::float8 - 1) < 1e-14) AS cos_ok,
+       bool_and(abs(tan(v) / t::float8 - 1) < 1e-14) AS tan_ok,
+       bool_and(abs(cot(v) / ct::float8 - 1) < 1e-14) AS cot_ok
+FROM angles;
+
+SELECT atan2(3::int128, 4.0) = atan2(3::int128, 4::int128) AS numeric_x,
+       atan2(3.0, 4::int128) = atan2(3::int128, 4::int128) AS numeric_y,
+       atan2(3::real, 4::int128) = pg_catalog.atan2(3, 4) AS real_y,
+       atan2(3::int128, 4::float8) = pg_catalog.atan2(3, 4) AS float_x,
+       atan2(NULL::numeric, 4::int128) IS NULL AS null_ok;
+
 --
 -- Integer utilities
 --
+SELECT pg_typeof(bit_count(1::int128)) AS count_type;
 SELECT bit_count(0::int128), bit_count(1::int128),
        bit_count(255::int128), bit_count((-1)::int128);
 SELECT width_bucket(5::int128, 0::int128, 10::int128, 2),

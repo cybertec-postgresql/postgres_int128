@@ -260,6 +260,16 @@ Most mathematical functions are `IMMUTABLE PARALLEL SAFE`. Locale-sensitive
 `to_char()` is `STABLE PARALLEL SAFE`. The `random()` function is
 `VOLATILE PARALLEL RESTRICTED` and shares PostgreSQL's `setseed()` stream.
 
+`sin()`, `cos()`, `tan()` and `cot()` take angles in radians. For integer
+magnitudes above 2^53, they reduce the angle to a small remainder using
+high-precision decimal arithmetic before converting to `double precision`.
+This preserves the difference between adjacent large angles. The final
+results are floating-point approximations.
+
+`atan2(y, x)` accepts an `int128` paired with another integer, `numeric`,
+`real` or `double precision` in either position. It converts both coordinates
+to `double precision` for the calculation.
+
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `round(int128)` | `int128` | identity |
@@ -296,7 +306,7 @@ Most mathematical functions are `IMMUTABLE PARALLEL SAFE`. Locale-sensitive
 | `atanh(int128)` | `float8` | |
 | `degrees(int128)` | `float8` | |
 | `radians(int128)` | `float8` | |
-| `bit_count(int128)` | `int4` | population count |
+| `bit_count(int128)` | `bigint` | number of set bits in the 128-bit representation |
 | `width_bucket(int128, int128, int128, int)` | `int4` | |
 | `random(int128, int128)` | `int128` | uniform in `[min, max]` |
 | `to_char(int128, text)` | `text` | delegates to `to_char(numeric, text)` |
@@ -508,10 +518,9 @@ SELECT * FROM windows WHERE span && '[100,200)'::int128range;
 
 ## Performance notes
 
-- Arithmetic uses native `__int128` operations. Overflow is detected with
-  `__builtin_add_overflow`, `__builtin_sub_overflow` and
-  `__builtin_mul_overflow`, which compile to a single flag-setting
-  instruction rather than a branchy pre-check.
+- Arithmetic uses native `__int128` operations. The compiler's overflow
+  built-ins check addition, subtraction and multiplication. The instruction
+  sequence depends on the operation, compiler and target architecture.
 - Values are loaded and stored with `memcpy()`. PostgreSQL has no 16-byte
   `typalign`, so a value in a tuple may be only 8-byte aligned; casting the
   pointer to `int128 *` would let the compiler emit aligned 16-byte loads
