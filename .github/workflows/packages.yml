@@ -1,0 +1,46 @@
+name: packages
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - 'debian/**'
+      - 'packaging/**'
+      - '.github/workflows/packages.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - debian:bookworm
+          - debian:trixie
+          - ubuntu:jammy
+          - ubuntu:noble
+          - ubuntu:resolute
+          - almalinux:8
+          - almalinux:9
+          - almalinux:10
+        arch: [amd64, arm64]
+        # The PostgreSQL yum repository serves Fedora for x86-64 only.
+        include:
+          - {image: 'fedora:44', arch: amd64}
+          - {image: 'fedora:45', arch: amd64}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test
+        run: packaging/build.sh ${{ matrix.image }}
+
+      - name: Name the artifact
+        id: name
+        run: echo "name=$(ls dist)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: dist/*/*

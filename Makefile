@@ -13,3 +13,7 @@ SHLIB_LINK += -lm
 PG_CONFIG ?= pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)
 include $(PGXS)
+
+# Out-of-tree (VPATH) builds, as used by Debian packaging, need the object
+# directory to exist.
+$(shell mkdir -p src)

@@ -12,3 +12,4 @@ Initial release.
 - Parallel aggregates with numeric accumulation for sums, averages,
   variance and standard deviation.
 - Mathematical functions, series generation and exact integer distances.
+- Debian and RPM packaging for the PostgreSQL apt and yum repositories.

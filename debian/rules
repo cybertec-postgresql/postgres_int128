@@ -1,0 +1,15 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@ --with pgxs
+
+# The regression suite needs an installed extension and a running server.
+# The pgxs dh addon runs it after installation (dh_pgxs_test), so there is
+# nothing to do at dh_auto_test time.
+override_dh_auto_test:
+
+override_dh_installdocs:
+	dh_installdocs --all README.md
+
+override_dh_installchangelogs:
+	dh_installchangelogs CHANGELOG.md

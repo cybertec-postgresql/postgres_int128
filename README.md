@@ -31,6 +31,7 @@ SELECT sum(amount) FROM ledger;
 - [Features](#features)
 - [Requirements](#requirements)
 - [Installation](#installation)
+- [Packages](#packages)
 - [The type](#the-type)
 - [Value range](#value-range)
 - [Operators](#operators)
@@ -69,8 +70,8 @@ SELECT sum(amount) FROM ledger;
 - `sum()`, `avg()`, `min()` and `max()` aggregates, all parallel safe.
 - Mathematical functions: rounding, powers, roots, logarithms,
   trigonometry, `bit_count()`, `width_bucket()`, `random()` and `to_char()`.
-- Statistical aggregates: `stddev_samp()`, `stddev_pop()`, `var_samp()` and
-  `var_pop()`.
+- Statistical aggregates: `stddev()`, `stddev_samp()`, `stddev_pop()`,
+  `variance()`, `var_samp()` and `var_pop()`.
 - Bitwise aggregates: `bit_and()`, `bit_or()` and `bit_xor()`.
 - `generate_series()`, `scale()`, `min_scale()`, `trim_scale()`,
   `int128_inc()`, `int128_dec()` and `pg_size_pretty()`.
@@ -134,6 +135,45 @@ SELECT round(12345::int128, -2) AS numeric_result,
        int128_round(12345::int128, -2) AS int128_result;
 ```
 
+## Packages
+
+The repository builds `.deb` and `.rpm` packages against the PostgreSQL
+community repositories ([apt](https://apt.postgresql.org/) and
+[yum](https://yum.postgresql.org/)):
+
+| Distribution | Container image | PostgreSQL | Package name |
+| --- | --- | --- | --- |
+| Debian 12, 13 | `debian:bookworm`, `debian:trixie` | 17, 18, 19 | `postgresql-NN-int128` |
+| Ubuntu 22.04, 24.04, 26.04 | `ubuntu:jammy`, `ubuntu:noble`, `ubuntu:resolute` | 17, 18, 19 | `postgresql-NN-int128` |
+| RHEL, AlmaLinux, Rocky Linux 8 | `almalinux:8` | 17, 18 | `int128_NN` |
+| RHEL, AlmaLinux, Rocky Linux 9, 10 | `almalinux:9`, `almalinux:10` | 17, 18, 19 | `int128_NN` |
+| Fedora 44, 45 (x86-64 only) | `fedora:44`, `fedora:45` | 17, 18, 19 | `int128_NN` |
+
+With Docker installed, build and test the packages for one distribution:
+
+```sh
+packaging/build.sh debian:trixie
+packaging/build.sh almalinux:9
+PLATFORM=linux/amd64 packaging/build.sh fedora:44
+```
+
+The script builds in a clean container, installs the packages, runs the
+regression suite against them and writes the results to `dist/`. To build for
+a subset of major versions, list them after the image:
+`packaging/build.sh debian:trixie 18`. `PLATFORM` selects the architecture.
+
+Install a package with the system package manager, which pulls in the server
+from the PostgreSQL repository:
+
+```sh
+sudo apt install ./postgresql-18-int128_1.0.0-1_amd64.deb
+sudo dnf install ./int128_18-1.0.0-1.el9.x86_64.rpm
+```
+
+The `packages` GitHub workflow runs the same script for every distribution and
+keeps the packages as build artifacts. Nothing is published to a package
+repository.
+
 ## The type
 
 | Property | Value |
@@ -177,7 +217,7 @@ SELECT '1_000'::int128, '0xFF'::int128, '0o77'::int128, '-0b_101'::int128;
 
 Out-of-range input is rejected:
 
-```sql
+```text
 SELECT '170141183460469231731687303715884105728'::int128;
 ERROR:  value "170141183460469231731687303715884105728" is out of range for type int128
 ```
@@ -211,6 +251,7 @@ machine word.
 | `~` | — | `int128` | `int128` | bitwise NOT |
 | `<<` | `int128` | `integer` | `int128` | left shift |
 | `>>` | `int128` | `integer` | `int128` | arithmetic right shift |
+| `<->` | `int128` | `int128` | `int128` | distance, `abs(a - b)` |
 
 All six comparisons accept `real` or `double precision` in either position.
 They compare the exact integer with the stored floating-point value. For
@@ -325,9 +366,12 @@ to `double precision` for the calculation.
 
 ```sql
 SELECT int128_round(12345::int128, -2) AS round, sqrt(144::int128), cos(0::int128);
- round | sqrt | cos
--------+------+-----
- 12300 |   12 |   1
+```
+
+```text
+ round |        sqrt        | cos
+-------+--------------------+-----
+ 12300 | 12.000000000000000 |   1
 ```
 
 ## Casts
@@ -361,6 +405,9 @@ point uses `rint()` and therefore round-half-to-even (`2.5` becomes `2`).
 
 ```sql
 SELECT 2.5::numeric::int128, 2.5::float8::int128;
+```
+
+```text
  int128 | int128
 --------+--------
       3 |      2
@@ -413,16 +460,19 @@ you want a single index type that can be combined with other GiST-indexed
 columns in a multicolumn exclusion constraint. For plain lookups and range
 scans, btree is smaller and faster.
 
-For `ORDER BY id <-> value`, PostgreSQL sorts the exact integer distances.
-GiST and SP-GiST can filter candidates. The final sort uses `int128` to
-distinguish distances that would round to the same floating-point value.
+No operator class returns rows in `<->` order. For
+`ORDER BY id <-> value`, PostgreSQL computes the distances and sorts them as
+`int128`, so distances that would be equal as floating-point values stay
+distinct. A `WHERE` clause on the column can still use an index.
 
 ### SP-GiST — `int128_spgist_ops` (default)
 
 The SP-GiST operator class is a one-dimensional binary search tree. Each
 ordinary split uses a median pivot to separate values below the pivot from
-values at or above it. When a split cannot separate the keys, PostgreSQL
-distributes rows across equivalent nodes. Searches visit all such nodes.
+values at or above it. If the median is also the smallest value on the page,
+the next larger value is used, so heavily repeated values do not prevent
+pruning. When all keys are equal, PostgreSQL distributes rows across
+equivalent nodes and searches visit all of them.
 
 ```sql
 CREATE INDEX ledger_id_spgist ON ledger USING spgist (id);
@@ -445,7 +495,8 @@ btree, so GIN is mainly useful for multicolumn GIN indexes that mix
 CREATE INDEX ledger_id_gin ON ledger USING gin (id);
 
 -- multicolumn GIN: int128 plus an array column
-CREATE INDEX ledger_gin ON ledger USING gin (id, tags);
+CREATE TABLE documents (id int128, tags text[]);
+CREATE INDEX documents_gin ON documents USING gin (id, tags);
 ```
 
 GiST and SP-GiST provide a direct `<>` strategy. GIN does not.
@@ -470,7 +521,7 @@ where it is orders of magnitude smaller than a btree index.
 
 ### Not provided
 
-GIN and BRIN do not support KNN ordering.
+No operator class supports nearest-neighbour (KNN) ordering by `<->`.
 
 ## Aggregates
 
@@ -534,10 +585,8 @@ SELECT * FROM windows WHERE span && '[100,200)'::int128range;
   built-ins check addition, subtraction and multiplication. The instruction
   sequence depends on the operation, compiler and target architecture.
 - Values are loaded and stored with `memcpy()`. PostgreSQL has no 16-byte
-  `typalign`, so a value in a tuple may be only 8-byte aligned; casting the
-  pointer to `int128 *` would let the compiler emit aligned 16-byte loads
-  that fault on strict-alignment targets. The `memcpy()` compiles to two
-  64-bit moves.
+  `typalign`, so a value in a tuple may be only 8-byte aligned. No code path
+  depends on 16-byte alignment.
 - The btree comparator and sort support function avoid fmgr call overhead
   during sorting.
 - Text output formats directly into a stack buffer; no `snprintf` with
@@ -551,6 +600,12 @@ SELECT * FROM windows WHERE span && '[100,200)'::int128range;
 - No typmod support (`int128(10)` is not a thing).
 - `<->` returns `int128` and raises an overflow error for distances above
   2^127 − 1. Use `abs(a::numeric - b::numeric)` for the full unsigned span.
+- There are no cross-type index operators with the built-in integer types. In
+  `bigint_column = value`, where `value` is an `int128`, the column is converted
+  to `int128` and its `bigint` index cannot serve as an index condition. Cast
+  the value instead: `bigint_column = value::bigint`. The same applies to joins
+  between `bigint` and `int128` columns.
+- The planner assumes that `generate_series()` over `int128` returns 1000 rows.
 - GIN range scans are correct but not selective; prefer btree for range
   predicates. GIN does not support `<>`.
 - Integer literals larger than `bigint` are typed as `numeric` by the
@@ -607,7 +662,7 @@ and BRIN operator classes. The suite is split into eleven files.
 | `int128_casts` | Every cast in both directions, rounding and range errors |
 | `int128_index` | btree, hash, BRIN minmax and minmax-multi, joins, primary/foreign keys, partitioning, btree skip support |
 | `int128_gist` | GiST scans, index-only scans, exact distance ordering, exclusion constraints, extreme values |
-| `int128_spgist` | SP-GiST scans, exact distance ordering, extreme values, all-same split path |
+| `int128_spgist` | SP-GiST scans, exact distance ordering, extreme values, all-same split path, pruning on skewed data |
 | `int128_gin` | GIN equality, ranges, `= ANY`, pending list, multicolumn GIN |
 | `int128_math` | Rounding, powers, roots, logs, trigonometry, `bit_count`, `width_bucket` (both forms), `random`, `to_char`, `generate_series`, `scale`, `int128_inc`/`dec`, `pg_size_pretty`, `int128_dist`, statistical aggregates |
 | `int128_resolution` | Fractional prepared parameters, mixed floating-point comparisons, precision boundaries, NaN and infinities |

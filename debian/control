@@ -1,0 +1,34 @@
+Source: int128
+Section: database
+Priority: optional
+Maintainer: Hans-Jürgen Schönig <hs@cybertec.at>
+Standards-Version: 4.6.2
+Build-Depends:
+ debhelper-compat (= 13),
+ postgresql-server-dev-all (>= 217~),
+Rules-Requires-Root: no
+Homepage: https://github.com/cybertec-postgresql/postgres_int128
+
+Package: postgresql-17-int128
+Architecture: amd64 arm64 ppc64el riscv64 s390x
+Depends: ${misc:Depends}, ${postgresql:Depends}, ${shlibs:Depends}
+Description: 128-bit signed integer type for PostgreSQL 17
+ The int128 extension adds a signed 128-bit integer type with checked
+ arithmetic, casts, aggregates, range types and btree, hash, GiST, SP-GiST,
+ GIN and BRIN operator classes.
+
+Package: postgresql-18-int128
+Architecture: amd64 arm64 ppc64el riscv64 s390x
+Depends: ${misc:Depends}, ${postgresql:Depends}, ${shlibs:Depends}
+Description: 128-bit signed integer type for PostgreSQL 18
+ The int128 extension adds a signed 128-bit integer type with checked
+ arithmetic, casts, aggregates, range types and btree, hash, GiST, SP-GiST,
+ GIN and BRIN operator classes.
+
+Package: postgresql-19-int128
+Architecture: amd64 arm64 ppc64el riscv64 s390x
+Depends: ${misc:Depends}, ${postgresql:Depends}, ${shlibs:Depends}
+Description: 128-bit signed integer type for PostgreSQL 19
+ The int128 extension adds a signed 128-bit integer type with checked
+ arithmetic, casts, aggregates, range types and btree, hash, GiST, SP-GiST,
+ GIN and BRIN operator classes.
