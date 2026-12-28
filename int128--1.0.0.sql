@@ -1,4 +1,4 @@
-/* int128--1.0.sql */
+/* int128--1.0.0.sql */
 
 -- complain if script is sourced in psql, rather than via CREATE EXTENSION
 \echo Use "CREATE EXTENSION int128" to load this file. \quit
@@ -264,8 +264,8 @@ CREATE CAST (int128 AS int2) WITH FUNCTION int2(int128) AS ASSIGNMENT;
 CREATE CAST (int128 AS int4) WITH FUNCTION int4(int128) AS ASSIGNMENT;
 CREATE CAST (int128 AS int8) WITH FUNCTION int8(int128) AS ASSIGNMENT;
 CREATE CAST (int128 AS numeric) WITH FUNCTION "numeric"(int128) AS IMPLICIT;
-CREATE CAST (int128 AS float8) WITH FUNCTION float8(int128) AS IMPLICIT;
-CREATE CAST (int128 AS float4) WITH FUNCTION float4(int128) AS IMPLICIT;
+CREATE CAST (int128 AS float8) WITH FUNCTION float8(int128) AS ASSIGNMENT;
+CREATE CAST (int128 AS float4) WITH FUNCTION float4(int128) AS ASSIGNMENT;
 
 --
 -- Operators
@@ -422,11 +422,6 @@ RETURNS int128
 AS 'MODULE_PATHNAME', 'int128_abs'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
-CREATE FUNCTION div(int128, int128)
-RETURNS int128
-AS 'MODULE_PATHNAME', 'int128_div'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
 CREATE FUNCTION mod(int128, int128)
 RETURNS int128
 AS 'MODULE_PATHNAME', 'int128_mod'
@@ -456,10 +451,10 @@ RETURNS int128
 AS 'MODULE_PATHNAME', 'int128_larger'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
-CREATE FUNCTION int128_accum(int128, int128)
+CREATE FUNCTION int128_sum_final(internal)
 RETURNS int128
-AS 'MODULE_PATHNAME', 'int128_accum'
-LANGUAGE C IMMUTABLE PARALLEL SAFE;
+AS 'MODULE_PATHNAME', 'int128_sum_final'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION int128_avg_accum(internal, int128)
 RETURNS internal
@@ -501,9 +496,12 @@ LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 --
 
 CREATE AGGREGATE sum(int128) (
-    SFUNC = int128_accum,
-    STYPE = int128,
-    COMBINEFUNC = int128_pl,
+    SFUNC = int128_avg_accum,
+    STYPE = internal,
+    FINALFUNC = int128_sum_final,
+    COMBINEFUNC = int128_avg_combine,
+    SERIALFUNC = int128_avg_serialize,
+    DESERIALFUNC = int128_avg_deserialize,
     PARALLEL = SAFE
 );
 
@@ -759,7 +757,7 @@ RETURNS int128
 AS 'MODULE_PATHNAME', 'int128_identity'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
-CREATE FUNCTION round(int128, int)
+CREATE FUNCTION int128_round(int128, int)
 RETURNS int128
 AS 'MODULE_PATHNAME', 'int128_round_scale'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
@@ -769,7 +767,7 @@ RETURNS int128
 AS 'MODULE_PATHNAME', 'int128_identity'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
-CREATE FUNCTION trunc(int128, int)
+CREATE FUNCTION int128_trunc(int128, int)
 RETURNS int128
 AS 'MODULE_PATHNAME', 'int128_trunc_scale'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
@@ -798,6 +796,14 @@ CREATE FUNCTION power(int128, int128)
 RETURNS numeric
 AS 'MODULE_PATHNAME', 'int128_power'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION int128_uplus(int128)
+RETURNS int128
+AS 'MODULE_PATHNAME', 'int128_identity'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR + (RIGHTARG = int128, FUNCTION = int128_uplus);
+CREATE OPERATOR ^ (LEFTARG = int128, RIGHTARG = int128, FUNCTION = power);
 
 CREATE FUNCTION pow(int128, int128)
 RETURNS numeric
@@ -834,12 +840,7 @@ RETURNS numeric
 AS 'MODULE_PATHNAME', 'int128_log'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
-CREATE FUNCTION log(int128, int128)
-RETURNS numeric
-AS 'MODULE_PATHNAME', 'int128_log_base'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
-CREATE FUNCTION factorial(int128)
+CREATE FUNCTION int128_factorial(int128)
 RETURNS numeric
 AS 'MODULE_PATHNAME', 'int128_factorial'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
@@ -942,7 +943,7 @@ LANGUAGE C VOLATILE STRICT PARALLEL RESTRICTED;
 CREATE FUNCTION to_char(int128, text)
 RETURNS text
 AS 'MODULE_PATHNAME', 'int128_to_char'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+LANGUAGE C STABLE STRICT PARALLEL SAFE;
 
 --
 -- Statistical aggregates
@@ -1028,6 +1029,26 @@ CREATE AGGREGATE var_pop(int128) (
     PARALLEL = SAFE
 );
 
+CREATE AGGREGATE variance(int128) (
+    SFUNC = int128_stat_accum,
+    STYPE = internal,
+    FINALFUNC = int128_var_samp,
+    COMBINEFUNC = int128_stat_combine,
+    SERIALFUNC = int128_stat_serialize,
+    DESERIALFUNC = int128_stat_deserialize,
+    PARALLEL = SAFE
+);
+
+CREATE AGGREGATE stddev(int128) (
+    SFUNC = int128_stat_accum,
+    STYPE = internal,
+    FINALFUNC = int128_stddev_samp,
+    COMBINEFUNC = int128_stat_combine,
+    SERIALFUNC = int128_stat_serialize,
+    DESERIALFUNC = int128_stat_deserialize,
+    PARALLEL = SAFE
+);
+
 CREATE AGGREGATE bit_and(int128) (
     SFUNC = int128_and,
     STYPE = int128,
@@ -1050,7 +1071,7 @@ CREATE AGGREGATE bit_xor(int128) (
 );
 
 --
--- Series, scale and utility functions
+-- Series and utility functions
 --
 
 CREATE FUNCTION generate_series(int128, int128)
@@ -1061,21 +1082,6 @@ LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 CREATE FUNCTION generate_series(int128, int128, int128)
 RETURNS SETOF int128
 AS 'MODULE_PATHNAME', 'int128_generate_series'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
-CREATE FUNCTION scale(int128)
-RETURNS int4
-AS 'MODULE_PATHNAME', 'int128_scale'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
-CREATE FUNCTION min_scale(int128)
-RETURNS int4
-AS 'MODULE_PATHNAME', 'int128_min_scale'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
-CREATE FUNCTION trim_scale(int128)
-RETURNS int128
-AS 'MODULE_PATHNAME', 'int128_identity'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION int128_inc(int128)
@@ -1094,7 +1100,7 @@ AS 'MODULE_PATHNAME', 'int128_pg_size_pretty'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 --
--- GiST KNN distance
+-- Exact integer distance
 --
 
 CREATE FUNCTION int128_dist(int128, int128)
@@ -1109,39 +1115,21 @@ CREATE OPERATOR <-> (
     COMMUTATOR = <->
 );
 
-CREATE FUNCTION int128_gist_distance(internal, int128, int2, oid, internal)
-RETURNS float8
-AS 'MODULE_PATHNAME', 'int128_gist_distance'
+--
+-- Discrete integer ranges
+--
+
+CREATE TYPE int128range;
+CREATE FUNCTION int128range_canonical(int128range)
+RETURNS int128range
+AS 'MODULE_PATHNAME', 'int128range_canonical'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
-ALTER OPERATOR FAMILY int128_gist_ops USING gist ADD
-    OPERATOR 15 <-> (int128, int128) FOR ORDER BY int128_ops,
-    FUNCTION 8 (int128, int128) int128_gist_distance(internal, int128, int2, oid, internal);
-
---
--- Range type
---
 
 CREATE TYPE int128range AS RANGE (
     subtype = int128,
-    subtype_diff = int128range_subdiff
+    subtype_diff = int128range_subdiff,
+    canonical = int128range_canonical
 );
-
---
--- Array-threshold width_bucket
---
-
-CREATE FUNCTION width_bucket(int128, int128[])
-RETURNS int4
-AS 'MODULE_PATHNAME', 'int128_width_bucket_array'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
---
--- SP-GiST KNN
---
-
-ALTER OPERATOR FAMILY int128_spgist_ops USING spgist ADD
-    OPERATOR 15 <-> (int128, int128) FOR ORDER BY int128_ops;
 
 --
 -- btree skip support (PostgreSQL 18+)

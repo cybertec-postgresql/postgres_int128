@@ -6,18 +6,18 @@ SET extra_float_digits = 0;
 --
 -- Rounding and truncation
 --
-SELECT round(12345::int128, -2), round(12355::int128, -2),
-       round((-12355)::int128, -2), round(123::int128, 2);
-SELECT trunc(12355::int128, -2), trunc((-12355)::int128, -2),
-       trunc(123::int128, 2);
+SELECT int128_round(12345::int128, -2), int128_round(12355::int128, -2),
+       int128_round((-12355)::int128, -2), int128_round(123::int128, 2);
+SELECT int128_trunc(12355::int128, -2), int128_trunc((-12355)::int128, -2),
+       int128_trunc(123::int128, 2);
 SELECT round(123::int128), trunc(123::int128), ceil(123::int128),
        ceiling(123::int128), floor(123::int128);
 SELECT sign((-5)::int128), sign(0::int128), sign(5::int128);
-SELECT round(5::int128, -1), round((-5)::int128, -1),
-       round(4::int128, -1), round((-4)::int128, -1);
-SELECT round('170141183460469231731687303715884105727'::int128, -1);
-SELECT round('-170141183460469231731687303715884105728'::int128, -1);
-SELECT trunc('-170141183460469231731687303715884105728'::int128, -1);
+SELECT int128_round(5::int128, -1), int128_round((-5)::int128, -1),
+       int128_round(4::int128, -1), int128_round((-4)::int128, -1);
+SELECT int128_round('170141183460469231731687303715884105727'::int128, -1);
+SELECT int128_round('-170141183460469231731687303715884105728'::int128, -1);
+SELECT int128_trunc('-170141183460469231731687303715884105728'::int128, -1);
 
 --
 -- Powers, roots and logarithms
@@ -28,8 +28,8 @@ SELECT sqrt(144::int128), sqrt(2::int128);
 SELECT cbrt(27::int128);
 SELECT exp(1::int128), ln(1::int128), log(100::int128),
        log10(1000::int128), log(2::int128, 8::int128);
-SELECT factorial(5::int128), factorial(0::int128);
-SELECT factorial((-1)::int128);
+SELECT int128_factorial(5::int128), int128_factorial(0::int128);
+SELECT int128_factorial((-1)::int128);
 
 --
 -- Trigonometric functions
@@ -96,3 +96,50 @@ SELECT bit_and(v), bit_or(v), bit_xor(v)
 FROM (VALUES (12::int128), (NULL)) s(v);
 SELECT bit_and(v), bit_or(v), bit_xor(v)
 FROM (VALUES (12::int128)) s(v) WHERE false;
+
+-- Bucket boundaries, reversed bounds, and an unrepresentable overflow bucket.
+SELECT width_bucket('99999999999999999999'::int128, 0::int128, '100000000000000000000'::int128, 10);
+SELECT width_bucket(v::int128, 10::int128, 0::int128, 10)
+FROM (VALUES (11), (10), (5), (0), (-1)) s(v);
+SELECT width_bucket(10::int128, 0::int128, 10::int128, 2147483647);
+
+-- Re-seeding must reproduce the same sequence even for full-width bounds.
+DO $$
+DECLARE
+    lo int128 := '-170141183460469231731687303715884105728';
+    hi int128 := '170141183460469231731687303715884105727';
+    draws int128[];
+BEGIN
+    PERFORM setseed(0.5);
+    draws := ARRAY(SELECT random(lo, hi) FROM generate_series(1, 8));
+    PERFORM setseed(0.5);
+    IF draws IS DISTINCT FROM ARRAY(SELECT random(lo, hi) FROM generate_series(1, 8)) THEN
+        RAISE EXCEPTION 'setseed did not reproduce the sequence';
+    END IF;
+END
+$$;
+SELECT provolatile FROM pg_proc WHERE oid = 'to_char(int128,text)'::regprocedure;
+
+-- Large common offsets must not affect variance or overflow the average.
+SELECT avg(v) = avg(v::numeric) AS avg_ok,
+       var_pop(v) = var_pop(v::numeric) AS pop_ok,
+       var_samp(v) = var_samp(v::numeric) AS samp_ok,
+       stddev_pop(v) = stddev_pop(v::numeric) AS stdpop_ok,
+       stddev_samp(v) = stddev_samp(v::numeric) AS stdsamp_ok
+FROM (VALUES ('170141183460469231731687303715884105726'::int128),
+             ('170141183460469231731687303715884105726'),
+             ('170141183460469231731687303715884105727'), (NULL)) s(v);
+SELECT avg(v) FROM (VALUES ('-170141183460469231731687303715884105728'::int128),
+                           ('-170141183460469231731687303715884105728')) s(v);
+
+-- Ordinary integer calls retain their built-in results and return types.
+SELECT round(42,1), trunc(9,1), log(2,8), div(7,3), scale(1), min_scale(1),
+       trim_scale(1), factorial(5), width_bucket(1, ARRAY[0,1,2]);
+SELECT pg_typeof(round(42::smallint, 1)), pg_typeof(trunc(9::bigint, 1)),
+       pg_typeof(div(7::bigint, 3::smallint)), log(2::smallint, 8::bigint),
+       factorial(5::smallint), width_bucket(1::bigint, ARRAY[0,1,2]::bigint[]);
+SELECT pg_typeof(round(42::int128, 1)), pg_typeof(div(7::int128, 3)),
+       width_bucket(5::int128, ARRAY[0,10,20]);
+SELECT variance(v), stddev(v), variance(v) = var_samp(v) AS same_var,
+       stddev(v) = stddev_samp(v) AS same_stddev
+FROM (VALUES (9007199254740992::int128), (9007199254740993::int128)) s(v);

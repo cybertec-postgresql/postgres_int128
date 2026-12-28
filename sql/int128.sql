@@ -145,3 +145,45 @@ INSERT INTO int128_range_test VALUES ('[1,10)'), ('[5,15)');
 CREATE INDEX int128_range_test_idx ON int128_range_test USING gist (r);
 SELECT * FROM int128_range_test WHERE r && '[7,8)'::int128range ORDER BY r;
 DROP TABLE int128_range_test;
+
+-- Input validation must report errors without aborting the statement.
+SELECT pg_input_is_valid('42', 'int128') AS valid,
+       pg_input_is_valid('abc', 'int128') AS invalid,
+       pg_input_is_valid('170141183460469231731687303715884105728', 'int128') AS overflow;
+SELECT sql_error_code FROM pg_input_error_info('abc', 'int128');
+SELECT sql_error_code FROM pg_input_error_info('-170141183460469231731687303715884105729', 'int128');
+
+-- Subtract before converting to float8, including across the signed boundary.
+SELECT int128range_subdiff(a, b) = 1 AS positive,
+       int128range_subdiff(b, a) = -1 AS negative
+FROM (VALUES ('100000000000000000001'::int128, '100000000000000000000'::int128)) s(a,b);
+SELECT int128range_subdiff('170141183460469231731687303715884105727',
+                           '-170141183460469231731687303715884105728') > 3.4e38::float8 AS full_span;
+
+-- Exact unary plus and exponentiation beyond the float8 precision boundary.
+SELECT +v, pg_typeof(+v), v ^ 1::int128 = v::numeric AS exact_power,
+       pg_typeof(v ^ 1::int128), v ^ 2 = power(v, 2) AS same_power
+FROM (VALUES (9007199254740993::int128)) s(v);
+SELECT +'170141183460469231731687303715884105727'::int128;
+
+-- Check the final sum, even when a partial sum is outside int128.
+SELECT sum(v ORDER BY i), sum(v ORDER BY i DESC), pg_typeof(sum(v))
+FROM (VALUES (1, '170141183460469231731687303715884105727'::int128),
+             (2, 1), (3, -1), (4, NULL)) s(i,v);
+SELECT sum(v ORDER BY i)
+FROM (VALUES (1, '-170141183460469231731687303715884105728'::int128),
+             (2, -1), (3, 1)) s(i,v);
+SELECT sum(NULL::int128) IS NULL AS all_null;
+
+-- Canonical discrete bounds, emptiness, adjacency and multirange merging.
+SELECT isempty('(1,2)'::int128range) AS empty_gap,
+       '[1,2)'::int128range = '[1,1]'::int128range AS equal,
+       '[1,1]'::int128range -|- '[2,2]'::int128range AS adjacent,
+       '{[1,1],[2,2]}'::int128multirange AS merged;
+SELECT int128range(hi, NULL, '()') AS above_max,
+       int128range(NULL, lo, '()') AS below_min,
+       int128range(lo, hi, '[]') = '(,)'::int128range AS full_domain,
+       int128range(hi, hi, '[]') @> hi AS has_max,
+       int128range(lo, lo, '[]') @> lo AS has_min
+FROM (VALUES ('-170141183460469231731687303715884105728'::int128,
+              '170141183460469231731687303715884105727'::int128)) s(lo,hi);

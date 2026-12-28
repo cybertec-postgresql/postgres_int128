@@ -3,10 +3,10 @@
 EXTENSION = int128
 MODULE_big = int128
 OBJS = src/int128.o
-DATA = int128--1.0.sql
+DATA = int128--1.0.0.sql
 PGFILEDESC = "int128 - 128-bit signed integer type"
 
-REGRESS = int128 int128_casts int128_index int128_gist int128_spgist int128_gin int128_math
+REGRESS = int128_compat int128 int128_casts int128_index int128_gist int128_spgist int128_gin int128_math
 
 SHLIB_LINK += -lm
 

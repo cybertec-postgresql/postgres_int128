@@ -26,20 +26,21 @@
 #include "postgres.h"
 
 #include <ctype.h>
+#include <float.h>
 #include <math.h>
 
 #include "access/gist.h"
 #include "access/spgist.h"
 #include "access/stratnum.h"
 #include "common/hashfn.h"
-#include "common/pg_prng.h"
 #include "fmgr.h"
 #include "funcapi.h"
+#include "nodes/miscnodes.h"
 #include "libpq/pqformat.h"
-#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
 #include "utils/numeric.h"
+#include "utils/rangetypes.h"
 #include "utils/sortsupport.h"
 #if PG_VERSION_NUM >= 180000
 #include "utils/skipsupport.h"
@@ -108,7 +109,7 @@ int128_cmp_internal(int128 a, int128 b)
  * and sign as int8in().  Overflow is detected before it happens.
  */
 static int128
-int128_parse(const char *str)
+int128_parse(const char *str, Node *escontext)
 {
 	const char *p = str;
 	bool		neg = false;
@@ -153,16 +154,14 @@ int128_parse(const char *str)
 	return (int128) acc;
 
 overflow:
-	ereport(ERROR,
+	ereturn(escontext, 0,
 			(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
 			 errmsg("value \"%s\" is out of range for type int128", str)));
-	return 0;					/* keep compiler quiet */
 
 invalid:
-	ereport(ERROR,
+	ereturn(escontext, 0,
 			(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 			 errmsg("invalid input syntax for type int128: \"%s\"", str)));
-	return 0;					/* keep compiler quiet */
 }
 
 /*
@@ -207,8 +206,11 @@ Datum
 int128_in(PG_FUNCTION_ARGS)
 {
 	char	   *str = PG_GETARG_CSTRING(0);
+	int128		value = int128_parse(str, fcinfo->context);
 
-	PG_RETURN_DATUM(int128_make(int128_parse(str)));
+	if (SOFT_ERROR_OCCURRED(fcinfo->context))
+		PG_RETURN_NULL();
+	PG_RETURN_DATUM(int128_make(value));
 }
 
 PG_FUNCTION_INFO_V1(int128_out);
@@ -725,7 +727,7 @@ numeric_to_int128_internal(Numeric num)
 												  Int32GetDatum(0)));
 	str = DatumGetCString(DirectFunctionCall1(numeric_out,
 											  NumericGetDatum(rounded)));
-	result = int128_parse(str);
+	result = int128_parse(str, NULL);
 	pfree(str);
 
 	return result;
@@ -857,7 +859,7 @@ PG_FUNCTION_INFO_V1(int128_to_float4);
 Datum
 int128_to_float4(PG_FUNCTION_ARGS)
 {
-	PG_RETURN_FLOAT4((float4) (float8) int128_get(PG_GETARG_DATUM(0)));
+	PG_RETURN_FLOAT4((float4) int128_get(PG_GETARG_DATUM(0)));
 }
 
 /*----------------------------------------------------------
@@ -885,189 +887,84 @@ int128_larger(PG_FUNCTION_ARGS)
 }
 
 /*
- * Transition function for sum(int128).  When called as an aggregate the
- * state lives in the aggregate context and can be updated in place, which
- * avoids one palloc per input row.
+ * Use PostgreSQL's numeric aggregate states, including their memory management
+ * and parallel serialization.  Pass the aggregate context through, but leave
+ * the executor's original argument slots untouched.
  */
-PG_FUNCTION_INFO_V1(int128_accum);
-Datum
-int128_accum(PG_FUNCTION_ARGS)
+static Datum
+int128_numeric_accum(FunctionCallInfo fcinfo, PGFunction transition)
 {
-	int128		v;
-	int128		cur;
-	int128		r;
+	LOCAL_FCINFO(args, 2);
+	Datum		result;
 
-	if (PG_ARGISNULL(1))
-	{
-		if (PG_ARGISNULL(0))
-			PG_RETURN_NULL();
-		PG_RETURN_DATUM(PG_GETARG_DATUM(0));
-	}
-
-	v = int128_get(PG_GETARG_DATUM(1));
-
-	if (PG_ARGISNULL(0))
-		PG_RETURN_DATUM(int128_make(v));
-
-	cur = int128_get(PG_GETARG_DATUM(0));
-
-	if (unlikely(__builtin_add_overflow(cur, v, &r)))
-		INT128_OVERFLOW();
-
-	if (AggCheckCallContext(fcinfo, NULL))
-	{
-		int128	   *state = (int128 *) PG_GETARG_POINTER(0);
-
-		memcpy(state, &r, sizeof(r));
-		PG_RETURN_POINTER(state);
-	}
-
-	PG_RETURN_DATUM(int128_make(r));
+	InitFunctionCallInfoData(*args, fcinfo->flinfo, 2, fcinfo->fncollation,
+							 fcinfo->context, fcinfo->resultinfo);
+	args->args[0] = fcinfo->args[0];
+	args->args[1].isnull = PG_ARGISNULL(1);
+	args->args[1].value = PG_ARGISNULL(1) ? (Datum) 0 :
+		NumericGetDatum(int128_to_numeric_internal(int128_get(PG_GETARG_DATUM(1))));
+	result = transition(args);
+	fcinfo->isnull = args->isnull;
+	return result;
 }
-
-typedef struct Int128AvgState
-{
-	int128		sum;
-	int64		count;
-} Int128AvgState;
 
 PG_FUNCTION_INFO_V1(int128_avg_accum);
 Datum
 int128_avg_accum(PG_FUNCTION_ARGS)
 {
-	Int128AvgState *state;
-
-	if (PG_ARGISNULL(0))
-	{
-		MemoryContext agg_context;
-		MemoryContext old_context;
-
-		/*
-		 * The transition type is internal, so nodeAgg will not copy the
-		 * state for us: it has to live in the aggregate context.
-		 */
-		if (!AggCheckCallContext(fcinfo, &agg_context))
-			elog(ERROR, "aggregate function called in non-aggregate context");
-
-		old_context = MemoryContextSwitchTo(agg_context);
-		state = (Int128AvgState *) palloc0(sizeof(Int128AvgState));
-		MemoryContextSwitchTo(old_context);
-	}
-	else
-		state = (Int128AvgState *) PG_GETARG_POINTER(0);
-
-	if (!PG_ARGISNULL(1))
-	{
-		int128		v = int128_get(PG_GETARG_DATUM(1));
-		int128		r;
-
-		if (unlikely(__builtin_add_overflow(state->sum, v, &r)))
-			INT128_OVERFLOW();
-		state->sum = r;
-		state->count++;
-	}
-
-	PG_RETURN_POINTER(state);
+	return int128_numeric_accum(fcinfo, numeric_avg_accum);
 }
 
 PG_FUNCTION_INFO_V1(int128_avg_combine);
 Datum
 int128_avg_combine(PG_FUNCTION_ARGS)
 {
-	Int128AvgState *state1;
-	Int128AvgState *state2;
-	int128		r;
-
-	if (PG_ARGISNULL(0) && PG_ARGISNULL(1))
-		PG_RETURN_NULL();
-	if (PG_ARGISNULL(0))
-		PG_RETURN_POINTER(PG_GETARG_POINTER(1));
-	if (PG_ARGISNULL(1))
-		PG_RETURN_POINTER(PG_GETARG_POINTER(0));
-
-	state1 = (Int128AvgState *) PG_GETARG_POINTER(0);
-	state2 = (Int128AvgState *) PG_GETARG_POINTER(1);
-
-	if (unlikely(__builtin_add_overflow(state1->sum, state2->sum, &r)))
-		INT128_OVERFLOW();
-	state1->sum = r;
-	state1->count += state2->count;
-
-	PG_RETURN_POINTER(state1);
+	return numeric_avg_combine(fcinfo);
 }
 
 PG_FUNCTION_INFO_V1(int128_avg_serialize);
 Datum
 int128_avg_serialize(PG_FUNCTION_ARGS)
 {
-	Int128AvgState *state = (Int128AvgState *) PG_GETARG_POINTER(0);
-	StringInfoData buf;
-
-	pq_begintypsend(&buf);
-	pq_sendint64(&buf, (int64) (((uint128) state->sum) >> 64));
-	pq_sendint64(&buf, (int64) (uint64) state->sum);
-	pq_sendint64(&buf, state->count);
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	return numeric_avg_serialize(fcinfo);
 }
 
 PG_FUNCTION_INFO_V1(int128_avg_deserialize);
 Datum
 int128_avg_deserialize(PG_FUNCTION_ARGS)
 {
-	bytea	   *sstate = PG_GETARG_BYTEA_PP(0);
-	StringInfoData buf;
-	Int128AvgState *state;
-	MemoryContext agg_context;
-	MemoryContext old_context;
-	uint64		hi;
-	uint64		lo;
-	uint128		u;
-
-	if (!AggCheckCallContext(fcinfo, &agg_context))
-		elog(ERROR, "aggregate function called in non-aggregate context");
-
-	initStringInfo(&buf);
-	appendBinaryStringInfo(&buf, VARDATA_ANY(sstate),
-						   VARSIZE_ANY_EXHDR(sstate));
-
-	old_context = MemoryContextSwitchTo(agg_context);
-	state = (Int128AvgState *) palloc(sizeof(Int128AvgState));
-	MemoryContextSwitchTo(old_context);
-
-	hi = (uint64) pq_getmsgint64(&buf);
-	lo = (uint64) pq_getmsgint64(&buf);
-	u = (((uint128) hi) << 64) | (uint128) lo;
-	memcpy(&state->sum, &u, sizeof(u));
-	state->count = pq_getmsgint64(&buf);
-
-	pfree(buf.data);
-
-	PG_RETURN_POINTER(state);
+	return numeric_avg_deserialize(fcinfo);
 }
 
 PG_FUNCTION_INFO_V1(int128_avg);
 Datum
 int128_avg(PG_FUNCTION_ARGS)
 {
-	Int128AvgState *state = (Int128AvgState *) PG_GETARG_POINTER(0);
-	Numeric		sum;
-	Numeric		count;
+	return numeric_avg(fcinfo);
+}
 
-	if (state->count == 0)
+/* Share the numeric accumulator with avg and check only the final sum. */
+PG_FUNCTION_INFO_V1(int128_sum_final);
+Datum
+int128_sum_final(PG_FUNCTION_ARGS)
+{
+	Datum		total = numeric_sum(fcinfo);
+
+	if (fcinfo->isnull)
 		PG_RETURN_NULL();
-
-	sum = int128_to_numeric_internal(state->sum);
-	count = DatumGetNumeric(DirectFunctionCall1(int8_numeric,
-												Int64GetDatum(state->count)));
-
-	PG_RETURN_DATUM(DirectFunctionCall2(numeric_div,
-										NumericGetDatum(sum),
-										NumericGetDatum(count)));
+	PG_RETURN_DATUM(int128_make(numeric_to_int128_internal(DatumGetNumeric(total))));
 }
 
 /*----------------------------------------------------------
  * BRIN minmax-multi distance support
  *---------------------------------------------------------*/
+
+/* Subtract before converting to float8. The full span needs 128 unsigned bits. */
+static inline uint128
+int128_distance(int128 a, int128 b)
+{
+	return a >= b ? (uint128) a - (uint128) b : (uint128) b - (uint128) a;
+}
 
 PG_FUNCTION_INFO_V1(int128_brin_minmax_multi_distance);
 Datum
@@ -1075,28 +972,79 @@ int128_brin_minmax_multi_distance(PG_FUNCTION_ARGS)
 {
 	int128		a = int128_get(PG_GETARG_DATUM(0));
 	int128		b = int128_get(PG_GETARG_DATUM(1));
-	uint128		diff;
 
-	if (a >= b)
-		diff = ((uint128) a) - ((uint128) b);
-	else
-		diff = ((uint128) b) - ((uint128) a);
-
-	PG_RETURN_FLOAT8((float8) diff);
+	PG_RETURN_FLOAT8((float8) int128_distance(a, b));
 }
 
 /*----------------------------------------------------------
  * Range type support
  *---------------------------------------------------------*/
 
+/*
+ * Represent discrete ranges as [lower, upper).  There is no successor of
+ * MAX, so an inclusive MAX is unbounded above. Likewise an inclusive MIN
+ * is equivalent to an unbounded lower end. Never increment MAX.
+ */
+PG_FUNCTION_INFO_V1(int128range_canonical);
+Datum
+int128range_canonical(PG_FUNCTION_ARGS)
+{
+	RangeType  *range = PG_GETARG_RANGE_P(0);
+	TypeCacheEntry *cache = range_get_typcache(fcinfo, RangeTypeGetOid(range));
+	RangeBound	lower;
+	RangeBound	upper;
+	bool		empty;
+
+	range_deserialize(cache, range, &lower, &upper, &empty);
+	if (empty)
+		PG_RETURN_RANGE_P(range);
+
+	if (!lower.infinite)
+	{
+		int128		lo = int128_get(lower.val);
+
+		if (!lower.inclusive)
+		{
+			if (lo == PG_INT128_MAX)
+				PG_RETURN_RANGE_P(make_empty_range(cache));
+			lower.val = int128_make(lo + 1);
+			lower.inclusive = true;
+		}
+		else if (lo == PG_INT128_MIN)
+		{
+			lower.infinite = true;
+			lower.inclusive = false;
+		}
+	}
+	if (!upper.infinite)
+	{
+		int128		hi = int128_get(upper.val);
+
+		if (upper.inclusive)
+		{
+			if (hi == PG_INT128_MAX)
+				upper.infinite = true;
+			else
+				upper.val = int128_make(hi + 1);
+			upper.inclusive = false;
+		}
+		else if (hi == PG_INT128_MIN)
+			PG_RETURN_RANGE_P(make_empty_range(cache));
+	}
+
+	/* Do not invoke the canonicalizer again via make_range(). */
+	PG_RETURN_RANGE_P(range_serialize(cache, &lower, &upper, false, NULL));
+}
+
 PG_FUNCTION_INFO_V1(int128range_subdiff);
 Datum
 int128range_subdiff(PG_FUNCTION_ARGS)
 {
-	float8		v1 = (float8) int128_get(PG_GETARG_DATUM(0));
-	float8		v2 = (float8) int128_get(PG_GETARG_DATUM(1));
+	int128		a = int128_get(PG_GETARG_DATUM(0));
+	int128		b = int128_get(PG_GETARG_DATUM(1));
+	float8		diff = (float8) int128_distance(a, b);
 
-	PG_RETURN_FLOAT8(v1 - v2);
+	PG_RETURN_FLOAT8(a < b ? -diff : diff);
 }
 
 /*----------------------------------------------------------
@@ -1272,11 +1220,19 @@ int128_gist_penalty(PG_FUNCTION_ARGS)
 	Int128GistKey *orig = (Int128GistKey *) DatumGetPointer(((GISTENTRY *) PG_GETARG_POINTER(0))->key);
 	Int128GistKey *new = (Int128GistKey *) DatumGetPointer(((GISTENTRY *) PG_GETARG_POINTER(1))->key);
 	float	   *result = (float *) PG_GETARG_POINTER(2);
-	double		old_size = (double) gist_key_upper(orig) - (double) gist_key_lower(orig);
-	double		new_size = (double) gist_key_upper(new) - (double) gist_key_lower(new);
-	double		penalty = new_size - old_size;
+	int128		lo = gist_key_lower(orig);
+	int128		hi = gist_key_upper(orig);
+	int128		new_lo = gist_key_lower(new);
+	int128		new_hi = gist_key_upper(new);
+	uint128		growth = 0;
 
-	*result = (penalty > 0) ? (float) penalty : 0.0f;
+	if (new_lo < lo)
+		growth += int128_distance(lo, new_lo);
+	if (new_hi > hi)
+		growth += int128_distance(new_hi, hi);
+
+	/* A full-domain expansion is slightly larger than FLT_MAX. */
+	*result = (double) growth >= FLT_MAX ? FLT_MAX : (float) growth;
 
 	PG_RETURN_POINTER(result);
 }
@@ -1454,8 +1410,8 @@ int128_gist_consistent(PG_FUNCTION_ARGS)
  *   label 0: values < pivot
  *   label 1: values >= pivot
  *
- * The pivot is the median of the values being split, so the tree stays
- * balanced.  inner_consistent() prunes a node when the query operator
+ * The median partitions the current page. Ordered inserts can still skew
+ * the tree. inner_consistent() prunes a node when the query operator
  * cannot match any value in that node's half-open range.
  *---------------------------------------------------------*/
 
@@ -1499,6 +1455,19 @@ int128_spgist_choose(PG_FUNCTION_ARGS)
 	int16		label;
 	int			i;
 
+	/*
+	 * allTheSame means the split failed to partition the input. The keys
+	 * need not be equal. Let core distribute inserts among equivalent nodes.
+	 */
+	if (in->allTheSame)
+	{
+		out->resultType = spgMatchNode;
+		out->result.matchNode.nodeN = 0;
+		out->result.matchNode.levelAdd = 1;
+		out->result.matchNode.restDatum = in->leafDatum;
+		PG_RETURN_VOID();
+	}
+
 	if (!in->hasPrefix)
 		elog(ERROR, "int128_spgist_choose: inner tuple has no prefix");
 
@@ -1519,28 +1488,6 @@ int128_spgist_choose(PG_FUNCTION_ARGS)
 		}
 		if (existing > label)
 			break;
-	}
-
-	if (in->allTheSame)
-	{
-		/*
-		 * Every value under this tuple equals the pivot, so the duplicated
-		 * node labels do not contain the label we need.  Split the tuple:
-		 * the upper tuple keeps the pivot and gets a dummy node (-2) that
-		 * points at the old nodes; the lower tuple has no prefix and keeps
-		 * the old nodes.  The next choose() call on the upper tuple can then
-		 * add the missing label.
-		 */
-		out->resultType = spgSplitTuple;
-		out->result.splitTuple.prefixHasPrefix = true;
-		out->result.splitTuple.prefixPrefixDatum = in->prefixDatum;
-		out->result.splitTuple.prefixNNodes = 1;
-		out->result.splitTuple.prefixNodeLabels =
-			(Datum *) palloc(sizeof(Datum));
-		out->result.splitTuple.prefixNodeLabels[0] = Int16GetDatum(-2);
-		out->result.splitTuple.childNodeN = 0;
-		out->result.splitTuple.postfixHasPrefix = false;
-		PG_RETURN_VOID();
 	}
 
 	out->resultType = spgAddNode;
@@ -1588,7 +1535,7 @@ int128_spgist_picksplit(PG_FUNCTION_ARGS)
 }
 
 /*
- * Does the half-open range [lo, hi] (either bound may be infinite) contain
+ * Does the closed range [lo, hi] (either bound may be infinite) contain
  * a value satisfying "value <strategy> query"?
  */
 static bool
@@ -1635,17 +1582,6 @@ int128_spgist_range_matches(bool lo_inf, int128 lo,
 	}
 }
 
-static double
-int128_spgist_range_distance(bool lo_inf, int128 lo, bool hi_inf, int128 hi,
-							 int128 query)
-{
-	if (!lo_inf && query < lo)
-		return (double) lo - (double) query;
-	if (!hi_inf && query > hi)
-		return (double) query - (double) hi;
-	return 0.0;
-}
-
 PG_FUNCTION_INFO_V1(int128_spgist_inner_consistent);
 Datum
 int128_spgist_inner_consistent(PG_FUNCTION_ARGS)
@@ -1661,8 +1597,6 @@ int128_spgist_inner_consistent(PG_FUNCTION_ARGS)
 
 	out->nodeNumbers = (int *) palloc(sizeof(int) * in->nNodes);
 	out->levelAdds = (int *) palloc(sizeof(int) * in->nNodes);
-	if (in->norderbys > 0)
-		out->distances = (double **) palloc(sizeof(double *) * in->nNodes);
 	out->nNodes = 0;
 
 	for (i = 0; i < in->nNodes; i++)
@@ -1675,18 +1609,10 @@ int128_spgist_inner_consistent(PG_FUNCTION_ARGS)
 		bool		res = true;
 		int			j;
 
-		if (!has_pivot)
+		if (in->allTheSame || !has_pivot)
 		{
 			lo_inf = true;
 			hi_inf = true;
-		}
-		else if (label == -2)
-		{
-			/* old all-the-same subtree: every value equals the pivot */
-			lo_inf = false;
-			hi_inf = false;
-			lo = pivot;
-			hi = pivot;
 		}
 		else if (label == 0)
 		{
@@ -1720,20 +1646,6 @@ int128_spgist_inner_consistent(PG_FUNCTION_ARGS)
 		{
 			out->nodeNumbers[out->nNodes] = i;
 			out->levelAdds[out->nNodes] = 1;
-			if (in->norderbys > 0)
-			{
-				double	   *dist = (double *) palloc(sizeof(double) * in->norderbys);
-				int			k;
-
-				for (k = 0; k < in->norderbys; k++)
-				{
-					int128		query = int128_get(in->orderbys[k].sk_argument);
-
-					dist[k] = int128_spgist_range_distance(lo_inf, lo, hi_inf, hi,
-														   query);
-				}
-				out->distances[out->nNodes] = dist;
-			}
 			out->nNodes++;
 		}
 	}
@@ -1786,20 +1698,6 @@ int128_spgist_leaf_consistent(PG_FUNCTION_ARGS)
 
 		if (!res)
 			break;
-	}
-
-	if (res && in->norderbys > 0)
-	{
-		double	   *dist = (double *) palloc(sizeof(double) * in->norderbys);
-		int			k;
-
-		for (k = 0; k < in->norderbys; k++)
-		{
-			int128		query = int128_get(in->orderbys[k].sk_argument);
-
-			dist[k] = fabs((double) val - (double) query);
-		}
-		out->distances = dist;
 	}
 
 	PG_RETURN_BOOL(res);
@@ -2098,18 +1996,6 @@ int128_log(PG_FUNCTION_ARGS)
 										NumericGetDatum(a)));
 }
 
-PG_FUNCTION_INFO_V1(int128_log_base);
-Datum
-int128_log_base(PG_FUNCTION_ARGS)
-{
-	Numeric		base = int128_arg_to_numeric(PG_GETARG_DATUM(0));
-	Numeric		value = int128_arg_to_numeric(PG_GETARG_DATUM(1));
-
-	PG_RETURN_DATUM(DirectFunctionCall2(numeric_log,
-										NumericGetDatum(base),
-										NumericGetDatum(value)));
-}
-
 PG_FUNCTION_INFO_V1(int128_factorial);
 Datum
 int128_factorial(PG_FUNCTION_ARGS)
@@ -2186,101 +2072,27 @@ PG_FUNCTION_INFO_V1(int128_width_bucket);
 Datum
 int128_width_bucket(PG_FUNCTION_ARGS)
 {
-	int128		operand = int128_get(PG_GETARG_DATUM(0));
-	int128		low = int128_get(PG_GETARG_DATUM(1));
-	int128		high = int128_get(PG_GETARG_DATUM(2));
-	int32		count = PG_GETARG_INT32(3);
-	Numeric		n_operand;
-	Numeric		n_low;
-	Numeric		n_high;
-	Numeric		n_count;
-	Numeric		n_diff;
-	Numeric		n_bucket;
-
-	if (count <= 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_ARGUMENT_FOR_NTILE),
-				 errmsg("count must be greater than zero")));
-	if (low >= high)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_ARGUMENT_FOR_NTILE),
-				 errmsg("lower bound cannot equal upper bound")));
-	if (operand < low)
-		PG_RETURN_INT32(0);
-	if (operand >= high)
-		PG_RETURN_INT32(count + 1);
-
-	n_operand = int128_to_numeric_internal(operand);
-	n_low = int128_to_numeric_internal(low);
-	n_high = int128_to_numeric_internal(high);
-	n_count = DatumGetNumeric(DirectFunctionCall1(int4_numeric,
-												  Int32GetDatum(count)));
-	n_diff = DatumGetNumeric(DirectFunctionCall2(numeric_sub,
-												 NumericGetDatum(n_operand),
-												 NumericGetDatum(n_low)));
-	n_bucket = DatumGetNumeric(DirectFunctionCall2(numeric_mul,
-												   NumericGetDatum(n_diff),
-												   NumericGetDatum(n_count)));
-	n_bucket = DatumGetNumeric(DirectFunctionCall2(numeric_div,
-												   NumericGetDatum(n_bucket),
-												   NumericGetDatum(DatumGetNumeric(DirectFunctionCall2(numeric_sub,
-																									   NumericGetDatum(n_high),
-																									   NumericGetDatum(n_low))))));
-	n_bucket = DatumGetNumeric(DirectFunctionCall1(numeric_floor,
-												   NumericGetDatum(n_bucket)));
-	n_bucket = DatumGetNumeric(DirectFunctionCall2(numeric_add,
-												   NumericGetDatum(n_bucket),
-												   NumericGetDatum(DatumGetNumeric(DirectFunctionCall1(int4_numeric,
-																									   Int32GetDatum(1))))));
-
-	PG_RETURN_DATUM(DirectFunctionCall1(numeric_int4,
-										NumericGetDatum(n_bucket)));
-}
-
-static inline uint128
-int128_random_u128(void)
-{
-	return (((uint128) pg_prng_uint64(&pg_global_prng_state)) << 64) |
-		(uint128) pg_prng_uint64(&pg_global_prng_state);
+	/* Core handles both directions, exact quotients and int4 overflow. */
+	PG_RETURN_DATUM(DirectFunctionCall4(width_bucket_numeric,
+										NumericGetDatum(int128_arg_to_numeric(PG_GETARG_DATUM(0))),
+										NumericGetDatum(int128_arg_to_numeric(PG_GETARG_DATUM(1))),
+										NumericGetDatum(int128_arg_to_numeric(PG_GETARG_DATUM(2))),
+										PG_GETARG_DATUM(3)));
 }
 
 PG_FUNCTION_INFO_V1(int128_random);
 Datum
 int128_random(PG_FUNCTION_ARGS)
 {
-	int128		lo = int128_get(PG_GETARG_DATUM(0));
-	int128		hi = int128_get(PG_GETARG_DATUM(1));
-	uint128		range;
-	uint128		r;
-	uint128		u;
-	int128		result;
+	Numeric		lo = int128_arg_to_numeric(PG_GETARG_DATUM(0));
+	Numeric		hi = int128_arg_to_numeric(PG_GETARG_DATUM(1));
+	Numeric		draw;
 
-	if (lo > hi)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("lower bound must be less than or equal to upper bound")));
-
-	range = (uint128) hi - (uint128) lo + 1;
-	if (range == 0)
-	{
-		/* full 128-bit range */
-		r = int128_random_u128();
-	}
-	else
-	{
-		uint128		rem = ((~(uint128) 0) % range + 1) % range;
-		uint128		bound = (~(uint128) 0) - rem + 1;
-
-		do
-		{
-			r = int128_random_u128();
-		} while (rem != 0 && r >= bound);
-		r %= range;
-	}
-
-	u = (uint128) lo + r;
-	memcpy(&result, &u, sizeof(result));
-	PG_RETURN_DATUM(int128_make(result));
+	/* Scale-zero bounds give integral draws from the SQL setseed() stream. */
+	draw = DatumGetNumeric(DirectFunctionCall2(numeric_random,
+											   NumericGetDatum(lo),
+											   NumericGetDatum(hi)));
+	PG_RETURN_DATUM(int128_make(numeric_to_int128_internal(draw)));
 }
 
 PG_FUNCTION_INFO_V1(int128_to_char);
@@ -2299,255 +2111,60 @@ int128_to_char(PG_FUNCTION_ARGS)
  * Statistical aggregates
  *---------------------------------------------------------*/
 
-typedef struct Int128StatState
-{
-	Numeric		sum;
-	Numeric		sum2;
-	int64		count;
-} Int128StatState;
-
-static Int128StatState *
-int128_stat_state_new(FunctionCallInfo fcinfo)
-{
-	MemoryContext agg_context;
-	MemoryContext old_context;
-	Int128StatState *state;
-
-	if (!AggCheckCallContext(fcinfo, &agg_context))
-		elog(ERROR, "aggregate function called in non-aggregate context");
-
-	old_context = MemoryContextSwitchTo(agg_context);
-	state = (Int128StatState *) palloc0(sizeof(Int128StatState));
-	state->sum = int128_to_numeric_internal(0);
-	state->sum2 = int128_to_numeric_internal(0);
-	MemoryContextSwitchTo(old_context);
-
-	return state;
-}
-
 PG_FUNCTION_INFO_V1(int128_stat_accum);
 Datum
 int128_stat_accum(PG_FUNCTION_ARGS)
 {
-	Int128StatState *state;
-
-	if (PG_ARGISNULL(0))
-		state = int128_stat_state_new(fcinfo);
-	else
-		state = (Int128StatState *) PG_GETARG_POINTER(0);
-
-	if (!PG_ARGISNULL(1))
-	{
-		MemoryContext agg_context;
-		MemoryContext old_context;
-		Numeric		v;
-		Numeric		v2;
-
-		if (!AggCheckCallContext(fcinfo, &agg_context))
-			elog(ERROR, "aggregate function called in non-aggregate context");
-
-		old_context = MemoryContextSwitchTo(agg_context);
-		v = int128_to_numeric_internal(int128_get(PG_GETARG_DATUM(1)));
-		v2 = DatumGetNumeric(DirectFunctionCall2(numeric_mul,
-												 NumericGetDatum(v),
-												 NumericGetDatum(v)));
-		state->sum = DatumGetNumeric(DirectFunctionCall2(numeric_add,
-														 NumericGetDatum(state->sum),
-														 NumericGetDatum(v)));
-		state->sum2 = DatumGetNumeric(DirectFunctionCall2(numeric_add,
-														  NumericGetDatum(state->sum2),
-														  NumericGetDatum(v2)));
-		state->count++;
-		MemoryContextSwitchTo(old_context);
-	}
-
-	PG_RETURN_POINTER(state);
+	return int128_numeric_accum(fcinfo, numeric_accum);
 }
 
 PG_FUNCTION_INFO_V1(int128_stat_combine);
 Datum
 int128_stat_combine(PG_FUNCTION_ARGS)
 {
-	Int128StatState *s1;
-	Int128StatState *s2;
-
-	if (PG_ARGISNULL(0) && PG_ARGISNULL(1))
-		PG_RETURN_NULL();
-	if (PG_ARGISNULL(0))
-		PG_RETURN_POINTER(PG_GETARG_POINTER(1));
-	if (PG_ARGISNULL(1))
-		PG_RETURN_POINTER(PG_GETARG_POINTER(0));
-
-	s1 = (Int128StatState *) PG_GETARG_POINTER(0);
-	s2 = (Int128StatState *) PG_GETARG_POINTER(1);
-
-	{
-		MemoryContext agg_context;
-		MemoryContext old_context;
-
-		if (!AggCheckCallContext(fcinfo, &agg_context))
-			elog(ERROR, "aggregate function called in non-aggregate context");
-
-		old_context = MemoryContextSwitchTo(agg_context);
-		s1->sum = DatumGetNumeric(DirectFunctionCall2(numeric_add,
-													  NumericGetDatum(s1->sum),
-													  NumericGetDatum(s2->sum)));
-		s1->sum2 = DatumGetNumeric(DirectFunctionCall2(numeric_add,
-													   NumericGetDatum(s1->sum2),
-													   NumericGetDatum(s2->sum2)));
-		s1->count += s2->count;
-		MemoryContextSwitchTo(old_context);
-	}
-
-	PG_RETURN_POINTER(s1);
+	return numeric_combine(fcinfo);
 }
 
 PG_FUNCTION_INFO_V1(int128_stat_serialize);
 Datum
 int128_stat_serialize(PG_FUNCTION_ARGS)
 {
-	Int128StatState *state = (Int128StatState *) PG_GETARG_POINTER(0);
-	StringInfoData buf;
-	char	   *s1;
-	char	   *s2;
-
-	s1 = DatumGetCString(DirectFunctionCall1(numeric_out,
-											 NumericGetDatum(state->sum)));
-	s2 = DatumGetCString(DirectFunctionCall1(numeric_out,
-											 NumericGetDatum(state->sum2)));
-
-	pq_begintypsend(&buf);
-	pq_sendint64(&buf, state->count);
-	pq_sendstring(&buf, s1);
-	pq_sendstring(&buf, s2);
-
-	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+	return numeric_serialize(fcinfo);
 }
 
 PG_FUNCTION_INFO_V1(int128_stat_deserialize);
 Datum
 int128_stat_deserialize(PG_FUNCTION_ARGS)
 {
-	bytea	   *sstate = PG_GETARG_BYTEA_PP(0);
-	StringInfoData buf;
-	Int128StatState *state;
-	MemoryContext agg_context;
-	MemoryContext old_context;
-	const char *s1;
-	const char *s2;
-
-	if (!AggCheckCallContext(fcinfo, &agg_context))
-		elog(ERROR, "aggregate function called in non-aggregate context");
-
-	initStringInfo(&buf);
-	appendBinaryStringInfo(&buf, VARDATA_ANY(sstate),
-						   VARSIZE_ANY_EXHDR(sstate));
-
-	old_context = MemoryContextSwitchTo(agg_context);
-	state = (Int128StatState *) palloc0(sizeof(Int128StatState));
-
-	state->count = pq_getmsgint64(&buf);
-	s1 = pq_getmsgstring(&buf);
-	s2 = pq_getmsgstring(&buf);
-	state->sum = DatumGetNumeric(DirectFunctionCall3(numeric_in,
-													 CStringGetDatum(s1),
-													 ObjectIdGetDatum(InvalidOid),
-													 Int32GetDatum(-1)));
-	state->sum2 = DatumGetNumeric(DirectFunctionCall3(numeric_in,
-													  CStringGetDatum(s2),
-													  ObjectIdGetDatum(InvalidOid),
-													  Int32GetDatum(-1)));
-	MemoryContextSwitchTo(old_context);
-
-	pfree(buf.data);
-
-	PG_RETURN_POINTER(state);
-}
-
-static Numeric
-int128_stat_variance(Int128StatState *state, bool sample)
-{
-	Numeric		n;
-	Numeric		sum_sq;
-	Numeric		var;
-
-	if (state->count == 0)
-		return NULL;
-	if (sample && state->count < 2)
-		return NULL;
-
-	n = DatumGetNumeric(DirectFunctionCall1(int8_numeric,
-											Int64GetDatum(state->count)));
-	sum_sq = DatumGetNumeric(DirectFunctionCall2(numeric_mul,
-												 NumericGetDatum(state->sum),
-												 NumericGetDatum(state->sum)));
-	sum_sq = DatumGetNumeric(DirectFunctionCall2(numeric_div,
-												 NumericGetDatum(sum_sq),
-												 NumericGetDatum(n)));
-	var = DatumGetNumeric(DirectFunctionCall2(numeric_sub,
-											  NumericGetDatum(state->sum2),
-											  NumericGetDatum(sum_sq)));
-	if (sample)
-		var = DatumGetNumeric(DirectFunctionCall2(numeric_div,
-												  NumericGetDatum(var),
-												  NumericGetDatum(DatumGetNumeric(DirectFunctionCall1(int8_numeric,
-																									  Int64GetDatum(state->count - 1))))));
-	else
-		var = DatumGetNumeric(DirectFunctionCall2(numeric_div,
-												  NumericGetDatum(var),
-												  NumericGetDatum(n)));
-
-	return var;
+	return numeric_deserialize(fcinfo);
 }
 
 PG_FUNCTION_INFO_V1(int128_var_pop);
 Datum
 int128_var_pop(PG_FUNCTION_ARGS)
 {
-	Int128StatState *state = (Int128StatState *) PG_GETARG_POINTER(0);
-	Numeric		var = int128_stat_variance(state, false);
-
-	if (var == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_DATUM(NumericGetDatum(var));
+	return numeric_var_pop(fcinfo);
 }
 
 PG_FUNCTION_INFO_V1(int128_var_samp);
 Datum
 int128_var_samp(PG_FUNCTION_ARGS)
 {
-	Int128StatState *state = (Int128StatState *) PG_GETARG_POINTER(0);
-	Numeric		var = int128_stat_variance(state, true);
-
-	if (var == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_DATUM(NumericGetDatum(var));
+	return numeric_var_samp(fcinfo);
 }
 
 PG_FUNCTION_INFO_V1(int128_stddev_pop);
 Datum
 int128_stddev_pop(PG_FUNCTION_ARGS)
 {
-	Int128StatState *state = (Int128StatState *) PG_GETARG_POINTER(0);
-	Numeric		var = int128_stat_variance(state, false);
-
-	if (var == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_DATUM(DirectFunctionCall1(numeric_sqrt,
-										NumericGetDatum(var)));
+	return numeric_stddev_pop(fcinfo);
 }
 
 PG_FUNCTION_INFO_V1(int128_stddev_samp);
 Datum
 int128_stddev_samp(PG_FUNCTION_ARGS)
 {
-	Int128StatState *state = (Int128StatState *) PG_GETARG_POINTER(0);
-	Numeric		var = int128_stat_variance(state, true);
-
-	if (var == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_DATUM(DirectFunctionCall1(numeric_sqrt,
-										NumericGetDatum(var)));
+	return numeric_stddev_samp(fcinfo);
 }
 
 /*----------------------------------------------------------
@@ -2604,20 +2221,6 @@ int128_generate_series(PG_FUNCTION_ARGS)
 	SRF_RETURN_NEXT(funcctx, int128_make(result));
 }
 
-PG_FUNCTION_INFO_V1(int128_scale);
-Datum
-int128_scale(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_INT32(0);
-}
-
-PG_FUNCTION_INFO_V1(int128_min_scale);
-Datum
-int128_min_scale(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_INT32(0);
-}
-
 PG_FUNCTION_INFO_V1(int128_inc);
 Datum
 int128_inc(PG_FUNCTION_ARGS)
@@ -2667,65 +2270,6 @@ int128_dist(PG_FUNCTION_ARGS)
 	if (r < 0)
 		r = -r;
 	PG_RETURN_DATUM(int128_make(r));
-}
-
-PG_FUNCTION_INFO_V1(int128_gist_distance);
-Datum
-int128_gist_distance(PG_FUNCTION_ARGS)
-{
-	GISTENTRY  *entry = (GISTENTRY *) PG_GETARG_POINTER(0);
-	int128		query = int128_get(PG_GETARG_DATUM(1));
-	Int128GistKey *key = (Int128GistKey *) DatumGetPointer(entry->key);
-	int128		lower = gist_key_lower(key);
-	int128		upper = gist_key_upper(key);
-	float8		dist;
-
-	if (query < lower)
-		dist = (float8) lower - (float8) query;
-	else if (query > upper)
-		dist = (float8) query - (float8) upper;
-	else
-		dist = 0.0;
-
-	PG_RETURN_FLOAT8(dist);
-}
-
-PG_FUNCTION_INFO_V1(int128_width_bucket_array);
-Datum
-int128_width_bucket_array(PG_FUNCTION_ARGS)
-{
-	int128		operand = int128_get(PG_GETARG_DATUM(0));
-	ArrayType  *thresholds = PG_GETARG_ARRAYTYPE_P(1);
-	char	   *data;
-	int			left;
-	int			right;
-
-	if (ARR_NDIM(thresholds) > 1)
-		ereport(ERROR,
-				(errcode(ERRCODE_ARRAY_SUBSCRIPT_ERROR),
-				 errmsg("thresholds must be one-dimensional array")));
-	if (array_contains_nulls(thresholds))
-		ereport(ERROR,
-				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-				 errmsg("thresholds array must not contain NULLs")));
-
-	data = (char *) ARR_DATA_PTR(thresholds);
-	left = 0;
-	right = ArrayGetNItems(ARR_NDIM(thresholds), ARR_DIMS(thresholds));
-
-	while (left < right)
-	{
-		int			mid = (left + right) / 2;
-		int128		threshold;
-
-		memcpy(&threshold, data + mid * sizeof(int128), sizeof(int128));
-		if (operand < threshold)
-			right = mid;
-		else
-			left = mid + 1;
-	}
-
-	PG_RETURN_INT32(left);
 }
 
 #if PG_VERSION_NUM >= 180000

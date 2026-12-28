@@ -52,14 +52,18 @@ SELECT * FROM int128_gist_extreme WHERE v > 0::int128 ORDER BY v;
 RESET enable_seqscan;
 
 --
--- KNN ordering
+-- Exact distance ordering, including values indistinguishable as float8
 --
 SET enable_seqscan = off;
-EXPLAIN (COSTS OFF)
 SELECT v FROM int128_gist WHERE v IS NOT NULL
 ORDER BY v <-> '500300000000000000000'::int128 LIMIT 3;
+INSERT INTO int128_gist VALUES
+    ('100000000000000000103'), ('100000000000000000102'), ('100000000000000000101');
 SELECT v FROM int128_gist WHERE v IS NOT NULL
-ORDER BY v <-> '500300000000000000000'::int128 LIMIT 3;
+ORDER BY v <-> '100000000000000000100'::int128 LIMIT 1;
+-- Even after exact subtraction, distinct distances can round to the same float8.
+SELECT v FROM int128_gist WHERE v > '100000000000000000100'::int128
+ORDER BY v <-> 0::int128 LIMIT 1;
 RESET enable_seqscan;
 
 --

@@ -1,4 +1,4 @@
-# int128 — a 128-bit integer type for PostgreSQL
+# int128 1.0.0 — a 128-bit integer type for PostgreSQL
 
 `int128` adds a native 128-bit signed integer type to PostgreSQL 17, 18 and 19.
 It stores values from `-170141183460469231731687303715884105728` to
@@ -43,6 +43,7 @@ SELECT sum(amount) FROM ledger;
 - [Range types](#range-types)
 - [Performance notes](#performance-notes)
 - [Limitations](#limitations)
+- [Backing up custom type comments](#backing-up-custom-type-comments)
 - [Regression tests](#regression-tests)
 - [License](#license)
 
@@ -56,16 +57,14 @@ SELECT sum(amount) FROM ledger;
 - Bitwise operators `&`, `|`, `#` (XOR), `~`, `<<` and `>>`.
 - Text and binary I/O, so `COPY ... WITH (FORMAT binary)` and client
   binary protocols work.
-- Implicit casts from `smallint`, `integer` and `bigint`; assignment casts
-  from `numeric`, `real` and `double precision`; implicit casts to `numeric`,
-  `real` and `double precision`; range-checked assignment casts to the
-  smaller integer types.
+- Implicit casts from `smallint`, `integer` and `bigint` and to `numeric`.
+  Conversions to floating point and conversions that can overflow or round
+  on input use assignment casts.
 - btree, hash, GiST, SP-GiST, GIN and BRIN operator classes, including BRIN
   `minmax` and `minmax-multi`.
 - btree skip-scan support on PostgreSQL 18 and later.
 - GiST support for exclusion constraints and index-only scans.
-- SP-GiST support using a balanced binary search tree over the 128-bit
-  value.
+- SP-GiST support using a binary search tree over the 128-bit value.
 - GIN support for equality, `= ANY(array)` and multicolumn GIN indexes.
 - `sum()`, `avg()`, `min()` and `max()` aggregates, all parallel safe.
 - Mathematical functions: rounding, powers, roots, logarithms,
@@ -77,7 +76,7 @@ SELECT sum(amount) FROM ledger;
   `int128_inc()`, `int128_dec()` and `pg_size_pretty()`.
 - `int128range` and `int128multirange` range types, including GiST-indexed
   range columns.
-- GiST and SP-GiST KNN ordering through the `<->` operator.
+- Exact integer distance ordering through the `<->` operator.
 - Sort support, btree deduplication and `in_range` support for window
   functions.
 - Works as a primary key, unique key, foreign key, hash/range partition key,
@@ -112,6 +111,24 @@ The extension is relocatable, so it can be installed into any schema:
 ```sql
 CREATE SCHEMA types;
 CREATE EXTENSION int128 SCHEMA types;
+```
+
+### SQL compatibility
+
+The extension uses PostgreSQL's built-in numeric functions for two-argument
+`round()`, `trunc()`, `log()` and `div()`, as well as `scale()`, `min_scale()`
+and `trim_scale()`. The implicit cast from `int128` to `numeric` is exact.
+Ordinary calls with integer literals, quoted numbers or untyped parameters
+continue to use PostgreSQL's functions.
+
+Use `int128_round()`, `int128_trunc()` or the `/` operator when the result
+must fit in an `int128`. Use `int128_factorial()` for an `int128` argument.
+For example, the following query returns the same rounded value in two
+different result types.
+
+```sql
+SELECT round(12345::int128, -2) AS numeric_result,
+       int128_round(12345::int128, -2) AS int128_result;
 ```
 
 ## The type
@@ -160,10 +177,9 @@ SELECT '170141183460469231731687303715884105728'::int128;
 ERROR:  value "170141183460469231731687303715884105728" is out of range for type int128
 ```
 
-Because the type is 16 bytes wide, PostgreSQL stores a pointer to the value
-in the tuple rather than the value itself. This is inherent: `Datum` is one
-machine word, and PostgreSQL only allows `typlen` 1, 2, 4 or 8 for
-pass-by-value types.
+PostgreSQL stores the 16 bytes inline in a tuple. During execution a
+`Datum` holds a pointer to those bytes because the value exceeds one
+machine word.
 
 ## Operators
 
@@ -176,6 +192,8 @@ pass-by-value types.
 | `>` | `int128` | `int128` | `boolean` | greater than |
 | `>=` | `int128` | `int128` | `boolean` | greater than or equal |
 | `+` | `int128` | `int128` | `int128` | addition |
+| `+` | — | `int128` | `int128` | identity |
+| `^` | `int128` | `int128` | `numeric` | exponentiation using `power()` |
 | `-` | `int128` | `int128` | `int128` | subtraction |
 | `*` | `int128` | `int128` | `int128` | multiplication |
 | `/` | `int128` | `int128` | `int128` | division, truncating toward zero |
@@ -189,7 +207,7 @@ pass-by-value types.
 | `<<` | `int128` | `integer` | `int128` | left shift |
 | `>>` | `int128` | `integer` | `int128` | arithmetic right shift |
 
-The comparison operators carry `HASHES` and `MERGES`, so hash joins and merge
+The equality operator carries `HASHES` and `MERGES`, so hash joins and merge
 joins are available. Selectivity is estimated with the standard scalar
 selectivity functions.
 
@@ -206,7 +224,8 @@ out-of-range shifts on `bigint`:
 | Function | Result | Description |
 | --- | --- | --- |
 | `abs(int128)` | `int128` | absolute value |
-| `div(int128, int128)` | `int128` | truncating division |
+| `int128_div(int128, int128)` | `int128` | checked division, equivalent to `/` |
+| `div(int128, int128)` | `numeric` | built-in truncating division |
 | `mod(int128, int128)` | `int128` | remainder |
 | `gcd(int128, int128)` | `int128` | greatest common divisor |
 | `lcm(int128, int128)` | `int128` | least common multiple |
@@ -224,11 +243,11 @@ out-of-range shifts on `bigint`:
 | `generate_series(int128, int128, int128)` | `setof int128` | inclusive series with step |
 | `scale(int128)` | `integer` | always 0 |
 | `min_scale(int128)` | `integer` | always 0 |
-| `trim_scale(int128)` | `int128` | identity |
+| `trim_scale(int128)` | `numeric` | built-in, returns the same value |
 | `int128_inc(int128)` | `int128` | add one |
 | `int128_dec(int128)` | `int128` | subtract one |
 | `pg_size_pretty(int128)` | `text` | human-readable size |
-| `width_bucket(int128, int128[])` | `integer` | array-threshold form |
+| `width_bucket(int128, int128[])` | `integer` | built-in array-threshold form |
 | `int128_dist(int128, int128)` | `int128` | absolute difference, used by `<->` |
 
 `gcd()` and `lcm()` follow the same conventions as their `bigint`
@@ -237,17 +256,16 @@ Results that cannot be represented raise `int128 out of range`.
 
 ## Mathematical functions
 
-All functions are `IMMUTABLE` and `PARALLEL SAFE` except `random()`, which is
-`VOLATILE PARALLEL RESTRICTED`. Algebraic functions return `numeric` for
-exactness; transcendental functions return `double precision`, matching
-PostgreSQL's `numeric` and `float8` conventions.
+Most mathematical functions are `IMMUTABLE PARALLEL SAFE`. Locale-sensitive
+`to_char()` is `STABLE PARALLEL SAFE`. The `random()` function is
+`VOLATILE PARALLEL RESTRICTED` and shares PostgreSQL's `setseed()` stream.
 
 | Function | Returns | Notes |
 | --- | --- | --- |
 | `round(int128)` | `int128` | identity |
-| `round(int128, int)` | `int128` | rounds to `10^-n` for negative `n`; half away from zero |
+| `int128_round(int128, int)` | `int128` | rounds to `10^-n` for negative `n`; half away from zero |
 | `trunc(int128)` | `int128` | identity |
-| `trunc(int128, int)` | `int128` | truncates to `10^-n` for negative `n` |
+| `int128_trunc(int128, int)` | `int128` | truncates to `10^-n` for negative `n` |
 | `ceil(int128)` | `int128` | identity |
 | `ceiling(int128)` | `int128` | identity |
 | `floor(int128)` | `int128` | identity |
@@ -261,7 +279,7 @@ PostgreSQL's `numeric` and `float8` conventions.
 | `log(int128)` | `numeric` | base 10 |
 | `log10(int128)` | `numeric` | base 10 |
 | `log(int128, int128)` | `numeric` | `log(base, value)` |
-| `factorial(int128)` | `numeric` | errors for negative input |
+| `int128_factorial(int128)` | `numeric` | errors for negative input |
 | `sin(int128)` | `float8` | |
 | `cos(int128)` | `float8` | |
 | `tan(int128)` | `float8` | |
@@ -284,7 +302,7 @@ PostgreSQL's `numeric` and `float8` conventions.
 | `to_char(int128, text)` | `text` | delegates to `to_char(numeric, text)` |
 
 ```sql
-SELECT round(12345::int128, -2), sqrt(144::int128), cos(0::int128);
+SELECT int128_round(12345::int128, -2) AS round, sqrt(144::int128), cos(0::int128);
  round | sqrt | cos
 -------+------+-----
  12300 |   12 |   1
@@ -304,10 +322,16 @@ SELECT round(12345::int128, -2), sqrt(144::int128), cos(0::int128);
 | `int128` | `integer` | assignment | range checked |
 | `int128` | `bigint` | assignment | range checked |
 | `int128` | `numeric` | implicit | exact |
-| `int128` | `real` | implicit | may lose precision |
-| `int128` | `double precision` | implicit | may lose precision |
+| `int128` | `real` | assignment | may lose precision |
+| `int128` | `double precision` | assignment | may lose precision |
 | `text` | `int128` | explicit (I/O) | parses the text representation |
 | `int128` | `text` | explicit (I/O) | formats the value |
+
+Keep the extension schema on `search_path` for native integer operators and
+aggregates. When the schema is hidden, the implicit conversion to `numeric`
+preserves precision but can change the result type and division semantics.
+For mixed arithmetic, explicitly choose the conversion, for example
+`v::double precision + f` or `v + f::numeric`.
 
 The rounding rules match PostgreSQL's existing `bigint` casts:
 `numeric` rounds half away from zero (`2.5` becomes `3`), while floating
@@ -324,11 +348,11 @@ SELECT 2.5::numeric::int128, 2.5::float8::int128;
 
 ### btree — `int128_ops` (default)
 
-Supports `=`, `<>`, `<`, `<=`, `>`, `>=`, `ORDER BY`, `DISTINCT`, `GROUP BY`,
+Supports `=`, `<`, `<=`, `>`, `>=`, `ORDER BY`, `DISTINCT`, `GROUP BY`,
 `IN`, `BETWEEN`, unique constraints, primary keys, foreign keys, range
 partitioning, merge joins and the `min()`/`max()` index optimisation. On
 PostgreSQL 18 and later it also provides skip-scan support for multicolumn
-indexes.
+indexes. A `<>` predicate is not a direct btree search strategy.
 
 ```sql
 CREATE INDEX ledger_id_idx ON ledger (id);
@@ -351,7 +375,7 @@ CREATE INDEX ledger_id_hash ON ledger USING hash (id);
 ### GiST — `int128_gist_ops` (default)
 
 The GiST operator class stores a bounding box `[lower, upper]` per subtree,
-so it supports the same comparison operators as btree, plus exclusion
+and supports all six comparisons including `<>`, exclusion
 constraints and index-only scans (through the `fetch` support function).
 
 ```sql
@@ -367,26 +391,25 @@ you want a single index type that can be combined with other GiST-indexed
 columns in a multicolumn exclusion constraint. For plain lookups and range
 scans, btree is smaller and faster.
 
-KNN ordering (`ORDER BY id <-> value`) is supported through the `<->`
-operator and the `int128_gist_distance()` support function. The distance is
-returned as `double precision`, so ordering is approximate for values beyond
-2^53.
+For `ORDER BY id <-> value`, PostgreSQL sorts the exact integer distances.
+GiST and SP-GiST can filter candidates. The final sort uses `int128` to
+distinguish distances that would round to the same floating-point value.
 
 ### SP-GiST — `int128_spgist_ops` (default)
 
 The SP-GiST operator class is a one-dimensional binary search tree. Each
-inner tuple stores a pivot (the median of the values being split) and has up
-to two nodes: values below the pivot and values at or above it. This gives
-logarithmic search for equality and range predicates, and avoids the page
-splits of a btree when values arrive in random order.
+ordinary split uses a median pivot to separate values below the pivot from
+values at or above it. When a split cannot separate the keys, PostgreSQL
+distributes rows across equivalent nodes. Searches visit all such nodes.
 
 ```sql
 CREATE INDEX ledger_id_spgist ON ledger USING spgist (id);
 ```
 
 SP-GiST is a good choice for read-mostly tables with random insert order.
-It does not support exclusion constraints or index-only scans. KNN ordering
-(`ORDER BY id <-> value`) is supported through the `<->` operator.
+It supports equality exclusion constraints such as
+`EXCLUDE USING spgist (id WITH =)`. This operator class does not provide
+index-only scans. Ordered inserts can skew the tree.
 
 ### GIN — `int128_gin_ops` (default)
 
@@ -403,7 +426,7 @@ CREATE INDEX ledger_id_gin ON ledger USING gin (id);
 CREATE INDEX ledger_gin ON ledger USING gin (id, tags);
 ```
 
-GIN does not support `<>`; use btree, GiST or SP-GiST for that.
+GiST and SP-GiST provide a direct `<>` strategy. GIN does not.
 
 ### BRIN — `int128_minmax_ops` (default) and `int128_minmax_multi_ops`
 
@@ -432,21 +455,23 @@ GIN and BRIN do not support KNN ordering.
 | Aggregate | Result | Notes |
 | --- | --- | --- |
 | `sum(int128)` | `int128` | overflow checked; parallel safe |
-| `avg(int128)` | `numeric` | exact; parallel safe |
+| `avg(int128)` | `numeric` | numeric accumulator; parallel safe |
 | `min(int128)` | `int128` | uses the btree opclass; parallel safe |
 | `max(int128)` | `int128` | uses the btree opclass; parallel safe |
 | `stddev_samp(int128)` | `numeric` | sample standard deviation; parallel safe |
 | `stddev_pop(int128)` | `numeric` | population standard deviation; parallel safe |
+| `stddev(int128)` | `numeric` | alias for `stddev_samp()` |
+| `variance(int128)` | `numeric` | alias for `var_samp()` |
 | `var_samp(int128)` | `numeric` | sample variance; parallel safe |
 | `var_pop(int128)` | `numeric` | population variance; parallel safe |
 | `bit_and(int128)` | `int128` | bitwise AND; parallel safe |
 | `bit_or(int128)` | `int128` | bitwise OR; parallel safe |
 | `bit_xor(int128)` | `int128` | bitwise XOR; parallel safe |
 
-`sum()` updates its transition value in place when running as an aggregate,
-so it does not allocate one value per input row. `avg()` accumulates an exact
-128-bit sum and a row count, then divides as `numeric`, so the result is
-exact even for values beyond the range of `double precision`.
+`sum()`, `avg()` and the statistical aggregates use PostgreSQL's `numeric`
+accumulators. Intermediate totals can exceed the `int128` range. Only the
+final result of `sum()` must fit in `int128`. The other aggregates use
+PostgreSQL's `numeric` rounding rules.
 
 ```sql
 SELECT sum(amount), avg(amount), min(amount), max(amount) FROM ledger;
@@ -465,8 +490,11 @@ FROM ledger;
 
 ## Range types
 
-The extension provides `int128range` and `int128multirange`, built on
-`int128range_subdiff()`:
+The range and multirange types represent discrete sets of integers. A finite range normally uses an inclusive lower bound and an
+exclusive upper bound. For example, `[1,1]` becomes `[1,2)`, `(1,2)` becomes
+`empty`, and adjacent multirange members merge. An inclusive minimum or
+maximum becomes unbounded on that side. An exclusive lower bound at the
+maximum or an exclusive upper bound at the minimum produces an empty range.
 
 ```sql
 SELECT '[1,10)'::int128range @> 5::int128;
@@ -491,7 +519,6 @@ SELECT * FROM windows WHERE span && '[100,200)'::int128range;
   64-bit moves.
 - The btree comparator and sort support function avoid fmgr call overhead
   during sorting.
-- `sum()` mutates its transition value in place.
 - Text output formats directly into a stack buffer; no `snprintf` with
   `long long` pairs is involved.
 - The type is pass-by-reference, so each value costs a pointer indirection
@@ -501,8 +528,8 @@ SELECT * FROM windows WHERE span && '[100,200)'::int128range;
 ## Limitations
 
 - No typmod support (`int128(10)` is not a thing).
-- GiST and SP-GiST KNN ordering use `double precision` distances, so they
-  are approximate for values beyond 2^53.
+- `<->` returns `int128` and raises an overflow error for distances above
+  2^127 − 1. Use `abs(a::numeric - b::numeric)` for the full unsigned span.
 - GIN range scans are correct but not selective; prefer btree for range
   predicates. GIN does not support `<>`.
 - Integer literals larger than `bigint` are typed as `numeric` by the
@@ -516,12 +543,33 @@ SELECT * FROM windows WHERE span && '[100,200)'::int128range;
 
   This is the same behaviour PostgreSQL has for `bigint` columns compared
   with out-of-range literals.
-- Other `numeric` formatting functions (for example `to_number()`) require
-  an explicit cast to `numeric`.
 - `to_jsonb()` and `row_to_json()` render `int128` values as JSON strings,
   because PostgreSQL's JSON categorisation only recognises the built-in
   numeric types. Cast to `numeric` for a JSON number:
   `to_jsonb(v::numeric)`.
+
+## Backing up custom type comments
+
+PostgreSQL recreates extension members from the installation script during
+restore. If you have customized type comments, save them separately alongside
+the dump. In `psql`, run this query in the source database.
+
+```sql
+\pset format unaligned
+\pset tuples_only on
+SELECT format('COMMENT ON TYPE %I.%I IS %L;', n.nspname, t.typname, d.description)
+FROM pg_extension e
+JOIN pg_namespace n ON n.oid = e.extnamespace
+JOIN pg_type t ON t.typnamespace = n.oid
+JOIN pg_description d ON d.classoid = 'pg_type'::regclass
+                     AND d.objoid = t.oid AND d.objsubid = 0
+WHERE e.extname = 'int128'
+  AND t.typname IN ('int128', 'int128range', 'int128multirange')
+\g type-comments.sql
+```
+
+After restoring into the same schema, run
+`psql -X -v ON_ERROR_STOP=1 -d target_db -f type-comments.sql`.
 
 ## Regression tests
 
@@ -529,15 +577,16 @@ The extension ships with a pg_regress suite covering I/O, arithmetic,
 overflow, bitwise operations, comparisons, hashing, binary output, casts,
 aggregates, window frames, range types, type integration, opclass
 validation, mathematical functions, and the btree, hash, GiST, SP-GiST, GIN
-and BRIN operator classes. The suite is split into seven files:
+and BRIN operator classes. The suite is split into eight files:
 
 | File | Coverage |
 | --- | --- |
+| `int128_compat` | Custom schema, built-in calls, prepared statements and independent views |
 | `int128` | I/O, arithmetic, bitwise, comparisons, hashing, binary output, aggregates, window frames, type integration, opclass validation, range types |
 | `int128_casts` | Every cast in both directions, rounding and range errors |
 | `int128_index` | btree, hash, BRIN minmax and minmax-multi, joins, primary/foreign keys, partitioning, btree skip support |
-| `int128_gist` | GiST scans, index-only scans, KNN ordering, exclusion constraints, extreme values |
-| `int128_spgist` | SP-GiST scans, KNN ordering, extreme values, all-same split path |
+| `int128_gist` | GiST scans, index-only scans, exact distance ordering, exclusion constraints, extreme values |
+| `int128_spgist` | SP-GiST scans, exact distance ordering, extreme values, all-same split path |
 | `int128_gin` | GIN equality, ranges, `= ANY`, pending list, multicolumn GIN |
 | `int128_math` | Rounding, powers, roots, logs, trigonometry, `bit_count`, `width_bucket` (both forms), `random`, `to_char`, `generate_series`, `scale`, `int128_inc`/`dec`, `pg_size_pretty`, `int128_dist`, statistical aggregates |
 

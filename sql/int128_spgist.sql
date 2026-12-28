@@ -57,17 +57,34 @@ INSERT INTO int128_spgist_same VALUES (4), (6);
 SELECT count(*) FROM int128_spgist_same WHERE v < 5::int128;
 SELECT count(*) FROM int128_spgist_same WHERE v = 5::int128;
 SELECT count(*) FROM int128_spgist_same WHERE v > 5::int128;
+-- Reversing insertion order used to hide the 6 in an allTheSame subtree.
+TRUNCATE int128_spgist_same;
+INSERT INTO int128_spgist_same SELECT 5::int128 FROM generate_series(1, 1000);
+INSERT INTO int128_spgist_same VALUES (6), (4);
+SELECT count(*) FROM int128_spgist_same WHERE v > 5::int128;
+SELECT count(*) FROM int128_spgist_same WHERE v = 6::int128;
+SELECT count(*) FROM int128_spgist_same WHERE v < 5::int128;
 RESET enable_seqscan;
 
 --
--- KNN ordering
+-- Exact distance ordering, including values indistinguishable as float8
 --
 SET enable_seqscan = off;
-EXPLAIN (COSTS OFF)
 SELECT v FROM int128_spgist WHERE v IS NOT NULL
 ORDER BY v <-> '500300000000000000000'::int128 LIMIT 3;
+INSERT INTO int128_spgist VALUES
+    ('100000000000000000103'), ('100000000000000000102'), ('100000000000000000101');
 SELECT v FROM int128_spgist WHERE v IS NOT NULL
-ORDER BY v <-> '500300000000000000000'::int128 LIMIT 3;
+ORDER BY v <-> '100000000000000000100'::int128 LIMIT 1;
+-- Even after exact subtraction, distinct distances can round to the same float8.
+SELECT v FROM int128_spgist WHERE v > '100000000000000000100'::int128
+ORDER BY v <-> 0::int128 LIMIT 1;
 RESET enable_seqscan;
 
 DROP TABLE int128_spgist, int128_spgist_extreme, int128_spgist_same;
+
+-- SP-GiST supports exclusion constraints on the equality strategy.
+CREATE TABLE int128_spgist_excl (v int128, EXCLUDE USING spgist (v WITH =));
+INSERT INTO int128_spgist_excl VALUES (1);
+INSERT INTO int128_spgist_excl VALUES (1);
+DROP TABLE int128_spgist_excl;

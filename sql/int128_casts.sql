@@ -73,3 +73,15 @@ DROP TABLE int128_cast_test;
 --
 SELECT '123'::text::int128;
 SELECT 123::int128::text;
+
+-- The integer is one above the midpoint between two adjacent real values.
+SELECT 1152921573326323713::int128::real = '1152921573326323713'::real AS single_rounding;
+
+-- Floating conversions remain available in assignments.
+CREATE TEMP TABLE int128_floats (a real, b double precision);
+INSERT INTO int128_floats VALUES (42::int128, 43::int128);
+SELECT * FROM int128_floats;
+SELECT casttarget::regtype, castcontext FROM pg_cast
+WHERE castsource = 'int128'::regtype AND casttarget IN ('real'::regtype, 'float8'::regtype)
+ORDER BY casttarget;
+DROP TABLE int128_floats;
