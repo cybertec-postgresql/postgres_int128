@@ -117,7 +117,10 @@ CREATE EXTENSION int128 SCHEMA types;
 
 The extension uses PostgreSQL's built-in numeric functions for two-argument
 `round()`, `trunc()`, `log()` and `div()`, as well as `scale()`, `min_scale()`
-and `trim_scale()`. The implicit cast from `int128` to `numeric` is exact.
+and `trim_scale()`. It also uses the built-in numeric versions of `power()`,
+`pow()`, `^` and four-argument `width_bucket()`. In prepared statements,
+untyped parameters paired with an `int128` in these operations accept
+fractions without rounding them to integers. The implicit cast from `int128` to `numeric` is exact.
 Ordinary calls with integer literals, quoted numbers or untyped parameters
 continue to use PostgreSQL's functions.
 
@@ -163,11 +166,13 @@ SELECT '-170141183460469231731687303715884105728'::int128;  -- minimum
 SELECT '170141183460469231731687303715884105728'::int128;   -- error
 ```
 
-Values are written as ordinary base-10 integers with an optional sign.
-Leading and trailing whitespace is accepted, matching `bigint` input:
+Output is decimal. Input accepts an optional sign, surrounding whitespace,
+digit separators and the same hexadecimal, octal and binary prefixes as
+`bigint`. A single underscore can separate digits or follow a base prefix.
 
 ```sql
 SELECT '42'::int128, '  -42  '::int128, '+7'::int128;
+SELECT '1_000'::int128, '0xFF'::int128, '0o77'::int128, '-0b_101'::int128;
 ```
 
 Out-of-range input is rejected:
@@ -206,6 +211,13 @@ machine word.
 | `~` | — | `int128` | `int128` | bitwise NOT |
 | `<<` | `int128` | `integer` | `int128` | left shift |
 | `>>` | `int128` | `integer` | `int128` | arithmetic right shift |
+
+All six comparisons accept `real` or `double precision` in either position.
+They compare the exact integer with the stored floating-point value. For
+example, `9007199254740993::int128 > 9007199254740992::float8` is true.
+NaN sorts above every integer. Mixed floating-point comparisons do not
+provide an `int128` index search condition. The extension uses the domain
+`int128_float_operand` internally to keep integer comparisons indexable.
 
 The equality operator carries `HASHES` and `MERGES`, so hash joins and merge
 joins are available. Selectivity is estimated with the standard scalar
@@ -586,7 +598,7 @@ The extension ships with a pg_regress suite covering I/O, arithmetic,
 overflow, bitwise operations, comparisons, hashing, binary output, casts,
 aggregates, window frames, range types, type integration, opclass
 validation, mathematical functions, and the btree, hash, GiST, SP-GiST, GIN
-and BRIN operator classes. The suite is split into eight files:
+and BRIN operator classes. The suite is split into eleven files.
 
 | File | Coverage |
 | --- | --- |
@@ -598,6 +610,9 @@ and BRIN operator classes. The suite is split into eight files:
 | `int128_spgist` | SP-GiST scans, exact distance ordering, extreme values, all-same split path |
 | `int128_gin` | GIN equality, ranges, `= ANY`, pending list, multicolumn GIN |
 | `int128_math` | Rounding, powers, roots, logs, trigonometry, `bit_count`, `width_bucket` (both forms), `random`, `to_char`, `generate_series`, `scale`, `int128_inc`/`dec`, `pg_size_pretty`, `int128_dist`, statistical aggregates |
+| `int128_resolution` | Fractional prepared parameters, mixed floating-point comparisons, precision boundaries, NaN and infinities |
+| `int128_properties` | Generated input, arithmetic, binary, range and aggregate checks against built-in types |
+| `int128_scans` | Multicolumn scans in both directions, skip scan execution on PostgreSQL 18+, indexed row sets after writes |
 
 With a running server and the extension installed:
 

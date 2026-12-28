@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [17, 18]
+        pg: [17, 18, 19]
     steps:
       - uses: actions/checkout@v4
 
@@ -26,8 +26,10 @@ jobs:
 
       - name: Start PostgreSQL
         run: |
-          sudo pg_ctlcluster ${{ matrix.pg }} main start
-          sudo -u postgres createuser -s runner
+          bin=/usr/lib/postgresql/${{ matrix.pg }}/bin
+          "$bin/initdb" -D "$RUNNER_TEMP/pgdata" -A trust --no-locale
+          "$bin/pg_ctl" -D "$RUNNER_TEMP/pgdata" -l "$RUNNER_TEMP/postgres.log" -o "-k $RUNNER_TEMP -c listen_addresses=''" start
+          echo "PGHOST=$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: Build
         run: make PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config

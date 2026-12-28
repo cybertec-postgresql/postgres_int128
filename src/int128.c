@@ -105,8 +105,7 @@ int128_cmp_internal(int128 a, int128 b)
 }
 
 /*
- * Parse a base-10 integer, accepting the same leading/trailing whitespace
- * and sign as int8in().  Overflow is detected before it happens.
+ * Accept the signs, base prefixes and digit separators used by int8in().
  */
 static int128
 int128_parse(const char *str, Node *escontext)
@@ -114,8 +113,11 @@ int128_parse(const char *str, Node *escontext)
 	const char *p = str;
 	bool		neg = false;
 	bool		any = false;
+	unsigned int base = 10;
 	uint128		acc = 0;
 	uint128		limit;
+	uint128		cutoff;
+	unsigned int last_digit;
 
 	while (isspace((unsigned char) *p))
 		p++;
@@ -128,13 +130,45 @@ int128_parse(const char *str, Node *escontext)
 
 	limit = neg ? ((uint128) PG_INT128_MAX + 1) : (uint128) PG_INT128_MAX;
 
-	while (*p >= '0' && *p <= '9')
+	if (*p == '0')
 	{
-		unsigned int digit = (unsigned int) (*p - '0');
+		switch (p[1])
+		{
+			case 'x': case 'X': base = 16; break;
+			case 'o': case 'O': base = 8; break;
+			case 'b': case 'B': base = 2; break;
+		}
+		if (base != 10)
+			p += 2;
+	}
 
-		if (acc > (limit - digit) / 10)
+	/* Compute the overflow boundary once, outside the digit loop. */
+	cutoff = limit / base;
+	last_digit = (unsigned int) (limit % base);
+	for (;;)
+	{
+		unsigned int digit;
+
+		/* A separator may follow a base prefix, but must precede a digit. */
+		if (*p == '_' && (any || base != 10))
+			p++;
+		else if (*p == '\0' || isspace((unsigned char) *p))
+			break;
+
+		if (*p >= '0' && *p <= '9')
+			digit = *p - '0';
+		else if (*p >= 'a' && *p <= 'f')
+			digit = *p - 'a' + 10;
+		else if (*p >= 'A' && *p <= 'F')
+			digit = *p - 'A' + 10;
+		else
+			goto invalid;
+		if (digit >= base)
+			goto invalid;
+
+		if (acc > cutoff || (acc == cutoff && digit > last_digit))
 			goto overflow;
-		acc = acc * 10 + digit;
+		acc = acc * base + digit;
 		any = true;
 		p++;
 	}
@@ -302,6 +336,48 @@ int128_ge(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(int128_get(PG_GETARG_DATUM(0)) >=
 				   int128_get(PG_GETARG_DATUM(1)));
 }
+
+/*
+ * Compare without rounding the integer to float8. Guard the conversion to
+ * int128 first, including NaN, which PostgreSQL sorts above positive infinity.
+ */
+static int
+int128_cmp_float8(int128 v, float8 f)
+{
+	int			cmp;
+
+	if (isnan(f) || f >= INT128_FLOAT_LIMIT)
+		return -1;
+	if (f < -INT128_FLOAT_LIMIT)
+		return 1;
+	cmp = int128_cmp_internal(v, (int128) f);
+	if (cmp != 0 || f == trunc(f))
+		return cmp;
+	return f < 0 ? 1 : -1;
+}
+
+#define INT128_FLOAT_CMP(name, op) \
+PG_FUNCTION_INFO_V1(int128_float8_##name); \
+Datum \
+int128_float8_##name(PG_FUNCTION_ARGS) \
+{ \
+	PG_RETURN_BOOL(int128_cmp_float8(int128_get(PG_GETARG_DATUM(0)), \
+									PG_GETARG_FLOAT8(1)) op 0); \
+} \
+PG_FUNCTION_INFO_V1(float8_int128_##name); \
+Datum \
+float8_int128_##name(PG_FUNCTION_ARGS) \
+{ \
+	PG_RETURN_BOOL(0 op int128_cmp_float8(int128_get(PG_GETARG_DATUM(1)), \
+										PG_GETARG_FLOAT8(0))); \
+}
+
+INT128_FLOAT_CMP(eq, ==)
+INT128_FLOAT_CMP(ne, !=)
+INT128_FLOAT_CMP(lt, <)
+INT128_FLOAT_CMP(le, <=)
+INT128_FLOAT_CMP(gt, >)
+INT128_FLOAT_CMP(ge, >=)
 
 PG_FUNCTION_INFO_V1(int128_cmp);
 Datum
@@ -1936,18 +2012,6 @@ int128_arg_to_numeric(Datum d)
 	return int128_to_numeric_internal(int128_get(d));
 }
 
-PG_FUNCTION_INFO_V1(int128_power);
-Datum
-int128_power(PG_FUNCTION_ARGS)
-{
-	Numeric		a = int128_arg_to_numeric(PG_GETARG_DATUM(0));
-	Numeric		b = int128_arg_to_numeric(PG_GETARG_DATUM(1));
-
-	PG_RETURN_DATUM(DirectFunctionCall2(numeric_power,
-										NumericGetDatum(a),
-										NumericGetDatum(b)));
-}
-
 PG_FUNCTION_INFO_V1(int128_sqrt);
 Datum
 int128_sqrt(PG_FUNCTION_ARGS)
@@ -2051,19 +2115,23 @@ int128_trig_argument(int128 v, int *quadrant)
 													 CStringGetDatum(quarter_pi_str),
 													 ObjectIdGetDatum(InvalidOid),
 													 Int32GetDatum(-1)));
-	half_pi = numeric_add_opt_error(quarter_pi, quarter_pi, NULL);
-	two_pi = numeric_mul_opt_error(half_pi, int64_to_numeric(4), NULL);
+	half_pi = DatumGetNumeric(DirectFunctionCall2(numeric_add,
+										 NumericGetDatum(quarter_pi), NumericGetDatum(quarter_pi)));
+	two_pi = DatumGetNumeric(DirectFunctionCall2(numeric_mul,
+										 NumericGetDatum(half_pi), NumericGetDatum(int64_to_numeric(4))));
 
 	/* Take the absolute value in numeric so INT128_MIN is safe. */
 	r = int128_to_numeric_internal(v);
 	if (v < 0)
 		r = DatumGetNumeric(DirectFunctionCall1(numeric_abs, NumericGetDatum(r)));
-	r = numeric_mod_opt_error(r, two_pi, NULL);
+	r = DatumGetNumeric(DirectFunctionCall2(numeric_mod,
+										 NumericGetDatum(r), NumericGetDatum(two_pi)));
 	/* At most four subtractions, all in decimal arithmetic. */
 	while (DatumGetInt32(DirectFunctionCall2(numeric_cmp, NumericGetDatum(r),
 											 NumericGetDatum(quarter_pi))) > 0)
 	{
-		r = numeric_sub_opt_error(r, half_pi, NULL);
+		r = DatumGetNumeric(DirectFunctionCall2(numeric_sub,
+										 NumericGetDatum(r), NumericGetDatum(half_pi)));
 		q++;
 	}
 	*quadrant = (v < 0 ? 4 - q : q) % 4;
@@ -2161,18 +2229,6 @@ int128_bit_count(PG_FUNCTION_ARGS)
 	uint64		hi = (uint64) (((uint128) v) >> 64);
 
 	PG_RETURN_INT64(__builtin_popcountll(lo) + __builtin_popcountll(hi));
-}
-
-PG_FUNCTION_INFO_V1(int128_width_bucket);
-Datum
-int128_width_bucket(PG_FUNCTION_ARGS)
-{
-	/* Core handles both directions, exact quotients and int4 overflow. */
-	PG_RETURN_DATUM(DirectFunctionCall4(width_bucket_numeric,
-										NumericGetDatum(int128_arg_to_numeric(PG_GETARG_DATUM(0))),
-										NumericGetDatum(int128_arg_to_numeric(PG_GETARG_DATUM(1))),
-										NumericGetDatum(int128_arg_to_numeric(PG_GETARG_DATUM(2))),
-										PG_GETARG_DATUM(3)));
 }
 
 PG_FUNCTION_INFO_V1(int128_random);

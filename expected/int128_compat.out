@@ -16,7 +16,10 @@ DROP FUNCTION round(integer, integer);
 CREATE VIEW ordinary_calls AS
 SELECT round(42,1), trunc(9,1), log(2,8), div(7,3), scale(1), min_scale(1),
        trim_scale(1), factorial(5), width_bucket(1, ARRAY[0,1,2]);
--- Mixed atan2 overloads must not capture calls with two ordinary coordinates.
+-- Mixed comparisons and atan2 must leave ordinary built-in calls independent.
+CREATE VIEW ordinary_comparisons AS
+SELECT 1::bigint = 1::float8 AS a, 2::real > 1 AS b, 3.5 > 3::bigint AS c,
+       1::smallint < 2::real AS d, 1::real <= 1::float8 AS e, 2::numeric <> 1 AS f;
 CREATE VIEW ordinary_angles AS SELECT atan2(3, 4.0) AS a, atan2(3.0, 4) AS b;
 SELECT round('12.34',1), trunc('12.34',1), log(2,'8'), div('7.5',2),
        scale('12.3'), min_scale('12.3'), trim_scale('12.30'), factorial('5');
@@ -64,6 +67,11 @@ WHERE amoplefttype = 'int128'::regtype AND amoppurpose = 'o';
 (1 row)
 
 DROP EXTENSION int128;
+DO $$ BEGIN
+    IF NOT (SELECT a AND b AND c AND d AND e AND f FROM ordinary_comparisons) THEN
+        RAISE EXCEPTION 'unexpected comparison result';
+    END IF;
+END $$;
 SELECT a = b AS same_angle FROM ordinary_angles;
  same_angle 
 ------------

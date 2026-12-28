@@ -333,6 +333,143 @@ CREATE OPERATOR >= (
     JOIN = scalargejoinsel
 );
 
+-- A domain keeps these candidates below the exact int128 match for
+-- integer operands. Otherwise preferred float8 would capture int128 = int4,
+-- losing integer precision and preventing ordinary index scans.
+CREATE DOMAIN int128_float_operand AS int128;
+
+CREATE FUNCTION int128_float8_eq(int128_float_operand, float8)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'int128_float8_eq'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR = (
+    LEFTARG = int128_float_operand, RIGHTARG = float8, FUNCTION = int128_float8_eq,
+    COMMUTATOR = =, NEGATOR = <>,
+    RESTRICT = eqsel, JOIN = eqjoinsel
+);
+
+CREATE FUNCTION float8_int128_eq(float8, int128_float_operand)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'float8_int128_eq'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR = (
+    LEFTARG = float8, RIGHTARG = int128_float_operand, FUNCTION = float8_int128_eq,
+    COMMUTATOR = =, NEGATOR = <>,
+    RESTRICT = eqsel, JOIN = eqjoinsel
+);
+
+CREATE FUNCTION int128_float8_ne(int128_float_operand, float8)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'int128_float8_ne'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR <> (
+    LEFTARG = int128_float_operand, RIGHTARG = float8, FUNCTION = int128_float8_ne,
+    COMMUTATOR = <>, NEGATOR = =,
+    RESTRICT = neqsel, JOIN = neqjoinsel
+);
+
+CREATE FUNCTION float8_int128_ne(float8, int128_float_operand)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'float8_int128_ne'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR <> (
+    LEFTARG = float8, RIGHTARG = int128_float_operand, FUNCTION = float8_int128_ne,
+    COMMUTATOR = <>, NEGATOR = =,
+    RESTRICT = neqsel, JOIN = neqjoinsel
+);
+
+CREATE FUNCTION int128_float8_lt(int128_float_operand, float8)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'int128_float8_lt'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR < (
+    LEFTARG = int128_float_operand, RIGHTARG = float8, FUNCTION = int128_float8_lt,
+    COMMUTATOR = >, NEGATOR = >=,
+    RESTRICT = scalarltsel, JOIN = scalarltjoinsel
+);
+
+CREATE FUNCTION float8_int128_lt(float8, int128_float_operand)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'float8_int128_lt'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR < (
+    LEFTARG = float8, RIGHTARG = int128_float_operand, FUNCTION = float8_int128_lt,
+    COMMUTATOR = >, NEGATOR = >=,
+    RESTRICT = scalarltsel, JOIN = scalarltjoinsel
+);
+
+CREATE FUNCTION int128_float8_le(int128_float_operand, float8)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'int128_float8_le'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR <= (
+    LEFTARG = int128_float_operand, RIGHTARG = float8, FUNCTION = int128_float8_le,
+    COMMUTATOR = >=, NEGATOR = >,
+    RESTRICT = scalarlesel, JOIN = scalarlejoinsel
+);
+
+CREATE FUNCTION float8_int128_le(float8, int128_float_operand)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'float8_int128_le'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR <= (
+    LEFTARG = float8, RIGHTARG = int128_float_operand, FUNCTION = float8_int128_le,
+    COMMUTATOR = >=, NEGATOR = >,
+    RESTRICT = scalarlesel, JOIN = scalarlejoinsel
+);
+
+CREATE FUNCTION int128_float8_gt(int128_float_operand, float8)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'int128_float8_gt'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR > (
+    LEFTARG = int128_float_operand, RIGHTARG = float8, FUNCTION = int128_float8_gt,
+    COMMUTATOR = <, NEGATOR = <=,
+    RESTRICT = scalargtsel, JOIN = scalargtjoinsel
+);
+
+CREATE FUNCTION float8_int128_gt(float8, int128_float_operand)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'float8_int128_gt'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR > (
+    LEFTARG = float8, RIGHTARG = int128_float_operand, FUNCTION = float8_int128_gt,
+    COMMUTATOR = <, NEGATOR = <=,
+    RESTRICT = scalargtsel, JOIN = scalargtjoinsel
+);
+
+CREATE FUNCTION int128_float8_ge(int128_float_operand, float8)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'int128_float8_ge'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR >= (
+    LEFTARG = int128_float_operand, RIGHTARG = float8, FUNCTION = int128_float8_ge,
+    COMMUTATOR = <=, NEGATOR = <,
+    RESTRICT = scalargesel, JOIN = scalargejoinsel
+);
+
+CREATE FUNCTION float8_int128_ge(float8, int128_float_operand)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'float8_int128_ge'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE OPERATOR >= (
+    LEFTARG = float8, RIGHTARG = int128_float_operand, FUNCTION = float8_int128_ge,
+    COMMUTATOR = <=, NEGATOR = <,
+    RESTRICT = scalargesel, JOIN = scalargejoinsel
+);
+
 CREATE OPERATOR + (
     LEFTARG = int128,
     RIGHTARG = int128,
@@ -792,24 +929,12 @@ RETURNS int128
 AS 'MODULE_PATHNAME', 'int128_sign'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
-CREATE FUNCTION power(int128, int128)
-RETURNS numeric
-AS 'MODULE_PATHNAME', 'int128_power'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
 CREATE FUNCTION int128_uplus(int128)
 RETURNS int128
 AS 'MODULE_PATHNAME', 'int128_identity'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE OPERATOR + (RIGHTARG = int128, FUNCTION = int128_uplus);
-CREATE OPERATOR ^ (LEFTARG = int128, RIGHTARG = int128, FUNCTION = power);
-
-CREATE FUNCTION pow(int128, int128)
-RETURNS numeric
-AS 'MODULE_PATHNAME', 'int128_power'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
 CREATE FUNCTION sqrt(int128)
 RETURNS numeric
 AS 'MODULE_PATHNAME', 'int128_sqrt'
@@ -940,11 +1065,6 @@ LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 CREATE FUNCTION bit_count(int128)
 RETURNS bigint
 AS 'MODULE_PATHNAME', 'int128_bit_count'
-LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
-
-CREATE FUNCTION width_bucket(int128, int128, int128, int)
-RETURNS int4
-AS 'MODULE_PATHNAME', 'int128_width_bucket'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION random(int128, int128)
